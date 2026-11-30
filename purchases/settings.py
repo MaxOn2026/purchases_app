@@ -61,13 +61,6 @@ REST_FRAMEWORK = {
     ],
 }
 
-EMAIL_BACKEND = "django.core.mail.backends.smtp.EmailBackend"
-EMAIL_HOST = "smtp.yandex.ru"          # или gmail, mail.ru и т.д.
-EMAIL_PORT = 465
-EMAIL_HOST_USER = "you@example.com"
-EMAIL_HOST_PASSWORD = "app-password"
-EMAIL_USE_SSL = True
-
 DJANGO_REST_PASSWORDRESET_TOKEN_CONFIG = {
     "CLASS": "django_rest_passwordreset.tokens.RandomStringTokenGenerator",
     "OPTIONS": {"min_length": 20, "max_length": 30},
