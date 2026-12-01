@@ -2,6 +2,8 @@ from django.urls import path
 from rest_framework_simplejwt.views import TokenRefreshView, TokenVerifyView
 from .views import hello_world, me, CustomTokenObtainPairView
 
+
+app_name = 'api'
 urlpatterns = [
     path('hello/', hello_world),
 

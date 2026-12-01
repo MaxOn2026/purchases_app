@@ -51,6 +51,7 @@ REST_FRAMEWORK = {
     # JWT authentication: clients send "Authorization: Bearer <access_token>"
     "DEFAULT_AUTHENTICATION_CLASSES": [
         "rest_framework_simplejwt.authentication.JWTAuthentication",
+        "rest_framework.authentication.SessionAuthentication",
     ],
     "DEFAULT_PERMISSION_CLASSES": [
         "rest_framework.permissions.IsAuthenticated",

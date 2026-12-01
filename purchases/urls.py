@@ -17,7 +17,9 @@ Including another URLconf
 from django.contrib import admin
 from django.urls import path, include
 
+app_name = 'purchases'
 urlpatterns = [
     path('admin/', admin.site.urls),
-    path('api/', include('api.urls')),
+    path('api/', include('api.urls', namespace='api')),
+    path(r'api/password_reset/', include('django_rest_passwordreset.urls', namespace='password_reset')),
 ]

@@ -10,22 +10,13 @@ def hello_world(request):
     return Response({"message": "Hello World!"})
 
 
+
+
 # Endpoint for obtaining a JWT token pair (access + refresh) using email + password.
 # POST /api/token/  {"email": "...", "password": "..."}
 class CustomTokenObtainPairView(TokenObtainPairView):
     # Our User model uses email as the login field instead of username
     username_field = "email"
-
-
-# Endpoint for refreshing an expired access token using a refresh token.
-# POST /api/token/refresh/  {"refresh": "..."}
-# We can reuse the default TokenRefreshView directly in urls.py.
-
-
-# Endpoint for verifying that a token is valid.
-# POST /api/token/verify/  {"token": "..."}
-# We can reuse the default TokenVerifyView directly in urls.py.
-
 
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
