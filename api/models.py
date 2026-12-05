@@ -26,7 +26,7 @@ USER_TYPE_CHOICES = (
 
 class UserManager(BaseUserManager):
     """
-    Миксин для управления пользователями
+    Менеджер для управления пользователями
     """
     use_in_migrations = True
 
@@ -90,6 +90,11 @@ class User(AbstractUser):
         ),
     )
     type = models.CharField(verbose_name='Тип пользователя', choices=USER_TYPE_CHOICES, max_length=5, default='buyer')
+    
+    def save(self, *args, **kwargs):
+        if not self.username:
+            self.username = self.email
+        super().save(*args, **kwargs)
 
     def __str__(self):
         return f'{self.first_name} {self.last_name}'
