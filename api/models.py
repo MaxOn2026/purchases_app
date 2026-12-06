@@ -155,6 +155,7 @@ class ProductInfo(models.Model):
     external_id = models.PositiveIntegerField(verbose_name='Внешний ИД')
     product = models.ForeignKey(Product, verbose_name='Продукт', related_name='product_infos', blank=True,
                                 on_delete=models.CASCADE)
+    description = models.TextField(verbose_name='Описание', blank=True)
     shop = models.ForeignKey(Shop, verbose_name='Магазин', related_name='product_infos', blank=True, on_delete=models.CASCADE)
     quantity = models.PositiveIntegerField(verbose_name='Количество')
     price = models.PositiveIntegerField(verbose_name='Цена')
@@ -169,7 +170,7 @@ class ProductInfo(models.Model):
 
 
 class Parameter(models.Model):
-    name = models.CharField(max_length=40, verbose_name='Название')
+    name = models.CharField(max_length=40, unique=True, verbose_name='Название')
 
     class Meta:
         verbose_name = 'Имя параметра'
@@ -200,6 +201,10 @@ class Contact(models.Model):
     user = models.ForeignKey(User, verbose_name='Пользователь',
                             related_name='contacts', blank=True,
                             on_delete=models.CASCADE)
+
+    first_name = models.CharField(max_length=150, verbose_name='Имя', blank=False)
+    last_name = models.CharField(max_length=150, verbose_name='Фамилия', blank=False)
+    middle_name = models.CharField(max_length=150, verbose_name='Отчество', blank=True)
 
     city = models.CharField(max_length=50, verbose_name='Город')
     street = models.CharField(max_length=100, verbose_name='Улица')
@@ -232,6 +237,13 @@ class Order(models.Model):
         verbose_name_plural = "Список заказ"
         ordering = ('-dt',)
 
+    @property
+    def total_price(self):
+        return sum(
+            item.quantity * item.product_info.price
+            for item in self.ordered_items.select_related('product_info')
+        )
+
     def __str__(self):
         return str(self.dt)
 
@@ -249,7 +261,7 @@ class OrderItem(models.Model):
         verbose_name = 'Заказанная позиция'
         verbose_name_plural = "Список заказанных позиций"
         constraints = [
-            models.UniqueConstraint(fields=['order_id', 'product_info'], name='unique_order_item'),
+            models.UniqueConstraint(fields=['order', 'product_info'], name='unique_order_item'),
         ]
 
 
