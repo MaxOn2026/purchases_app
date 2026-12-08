@@ -3,8 +3,11 @@ from django.core.cache import cache
 from django.test import TestCase
 from django.urls import reverse
 from django_rest_passwordreset.models import ResetPasswordToken
+from rest_framework.request import Request
+from rest_framework.test import APIRequestFactory, force_authenticate
 
 from api.models import ConfirmEmailToken, User
+from api.permissions import IsShop
 
 
 class LoginTest(TestCase):
@@ -162,3 +165,32 @@ class PasswordResetTest(TestCase):
             content_type='application/json',
         )
         self.assertEqual(response.status_code, 429)
+
+
+class IsShopPermissionTest(TestCase):
+    def setUp(self):
+        self.factory = APIRequestFactory()
+        self.shop_user = User.objects.create_user(
+            email='shop@example.com', password='StrongPass123!', is_active=True, type='shop',
+        )
+        self.buyer_user = User.objects.create_user(
+            email='buyer@example.com', password='StrongPass123!', is_active=True, type='buyer',
+        )
+
+    def _make_request(self, user=None):
+        django_request = self.factory.get('/')
+        if user is not None:
+            force_authenticate(django_request, user=user)
+        return Request(django_request)
+
+    def test_anonymous_user_is_denied(self):
+        request = self._make_request()
+        self.assertFalse(IsShop().has_permission(request, None))
+
+    def test_buyer_is_denied(self):
+        request = self._make_request(self.buyer_user)
+        self.assertFalse(IsShop().has_permission(request, None))
+
+    def test_shop_is_allowed(self):
+        request = self._make_request(self.shop_user)
+        self.assertTrue(IsShop().has_permission(request, None))
