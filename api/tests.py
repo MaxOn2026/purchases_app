@@ -1,4 +1,5 @@
 from django.core import mail
+from django.core.cache import cache
 from django.test import TestCase
 from django.urls import reverse
 from django_rest_passwordreset.models import ResetPasswordToken
@@ -78,6 +79,7 @@ class ConfirmEmailTest(TestCase):
 
 class PasswordResetTest(TestCase):
     def setUp(self):
+        cache.clear()
         self.user = User.objects.create_user(email='buyer@example.com', password='OldPass12345', is_active=True)
 
     def test_reset_request_sends_email_with_token(self):
@@ -113,3 +115,50 @@ class PasswordResetTest(TestCase):
             content_type='application/json',
         )
         self.assertEqual(login.status_code, 200)
+
+    def test_validate_token_accepts_valid_token(self):
+        self.client.post(
+            reverse('password_reset:reset-password-request'),
+            {'email': 'buyer@example.com'},
+            content_type='application/json',
+        )
+        token = ResetPasswordToken.objects.get(user=self.user)
+
+        response = self.client.post(
+            reverse('password_reset:reset-password-validate'),
+            {'token': token.key},
+            content_type='application/json',
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()['status'], 'OK')
+
+    def test_validate_token_rejects_unknown_token(self):
+        response = self.client.post(
+            reverse('password_reset:reset-password-validate'),
+            {'token': 'unknown-token'},
+            content_type='application/json',
+        )
+        self.assertEqual(response.status_code, 404)
+
+    def test_reset_request_for_unknown_email_sends_nothing(self):
+        response = self.client.post(
+            reverse('password_reset:reset-password-request'),
+            {'email': 'nobody@example.com'},
+            content_type='application/json',
+        )
+        self.assertIn(response.status_code, (200, 400))
+        self.assertEqual(len(mail.outbox), 0)
+
+    def test_reset_request_is_throttled_after_limit(self):
+        for _ in range(3):
+            self.client.post(
+                reverse('password_reset:reset-password-request'),
+                {'email': 'buyer@example.com'},
+                content_type='application/json',
+            )
+        response = self.client.post(
+            reverse('password_reset:reset-password-request'),
+            {'email': 'buyer@example.com'},
+            content_type='application/json',
+        )
+        self.assertEqual(response.status_code, 429)
