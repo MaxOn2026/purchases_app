@@ -1,6 +1,6 @@
 from django.urls import path
 from rest_framework_simplejwt.views import TokenRefreshView, TokenVerifyView
-from .views import hello_world, me, CustomTokenObtainPairView
+from .views import confirm_email, hello_world, me, register, CustomTokenObtainPairView
 
 
 app_name = 'api'
@@ -9,6 +9,9 @@ urlpatterns = [
 
     # Login with email + password, returns access and refresh tokens
     path('login/', CustomTokenObtainPairView.as_view(), name='login'),
+
+    path('register/', register, name='register'),
+    path('confirm-email/', confirm_email, name='confirm_email'),
 
     # JWT endpoints
     path('token/', CustomTokenObtainPairView.as_view(), name='token_obtain_pair'),   # get access+refresh tokens

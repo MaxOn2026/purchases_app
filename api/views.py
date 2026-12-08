@@ -1,8 +1,11 @@
 from django.shortcuts import render
 from rest_framework.decorators import api_view, permission_classes
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework_simplejwt.views import TokenObtainPairView
+
+from .models import ConfirmEmailToken
+from .serializers import ConfirmEmailSerializer, RegisterSerializer
 
 
 @api_view(['GET'])
@@ -17,6 +20,29 @@ def hello_world(request):
 class CustomTokenObtainPairView(TokenObtainPairView):
     # Our User model uses email as the login field instead of username
     username_field = "email"
+
+@api_view(['POST'])
+@permission_classes([AllowAny])
+def register(request):
+    """Create an inactive user and send an email confirmation token."""
+    serializer = RegisterSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    serializer.save()
+    return Response({'message': 'Письмо с токеном отправлено на email'}, status=201)
+
+
+@api_view(['POST'])
+@permission_classes([AllowAny])
+def confirm_email(request):
+    """Activate the user whose email confirmation token matches."""
+    serializer = ConfirmEmailSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    user = serializer.validated_data['confirm_token'].user
+    user.is_active = True
+    user.save(update_fields=['is_active'])
+    ConfirmEmailToken.objects.filter(user=user).delete()
+    return Response({'message': 'Email подтвержден'})
+
 
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
