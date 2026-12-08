@@ -7,6 +7,9 @@ app_name = 'api'
 urlpatterns = [
     path('hello/', hello_world),
 
+    # Login with email + password, returns access and refresh tokens
+    path('login/', CustomTokenObtainPairView.as_view(), name='login'),
+
     # JWT endpoints
     path('token/', CustomTokenObtainPairView.as_view(), name='token_obtain_pair'),   # get access+refresh tokens
     path('token/refresh/', TokenRefreshView.as_view(), name='token_refresh'),        # refresh access token
