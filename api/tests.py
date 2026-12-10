@@ -6,7 +6,9 @@ from django_rest_passwordreset.models import ResetPasswordToken
 from rest_framework.request import Request
 from rest_framework.test import APIRequestFactory, force_authenticate
 
-from api.models import ConfirmEmailToken, User
+from api.models import (
+    Category, ConfirmEmailToken, Parameter, Product, ProductInfo, ProductParameter, Shop, User,
+)
 from api.permissions import IsShop
 
 
@@ -194,3 +196,53 @@ class IsShopPermissionTest(TestCase):
     def test_shop_is_allowed(self):
         request = self._make_request(self.shop_user)
         self.assertTrue(IsShop().has_permission(request, None))
+
+
+class ProductCatalogTest(TestCase):
+    def setUp(self):
+        self.buyer = User.objects.create_user(email='buyer@example.com', password='StrongPass123!', is_active=True)
+        self.shop_a = Shop.objects.create(name='Shop A')
+        self.shop_b = Shop.objects.create(name='Shop B')
+        self.category = Category.objects.create(name='Phones')
+        self.product = Product.objects.create(name='Galaxy', category=self.category)
+        self.info_a = ProductInfo.objects.create(
+            product=self.product, shop=self.shop_a, external_id=1, model='S24',
+            quantity=5, price=100, price_rrc=120,
+        )
+        self.info_b = ProductInfo.objects.create(
+            product=self.product, shop=self.shop_b, external_id=2, model='S24',
+            quantity=3, price=90, price_rrc=120,
+        )
+        parameter = Parameter.objects.create(name='Color')
+        ProductParameter.objects.create(product_info=self.info_a, parameter=parameter, value='Black')
+        self.client.force_login(self.buyer)
+
+    def test_list_requires_authentication(self):
+        self.client.logout()
+        response = self.client.get(reverse('api:product-list'))
+        self.assertEqual(response.status_code, 401)
+
+    def test_list_returns_all_offers(self):
+        response = self.client.get(reverse('api:product-list'))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(response.json()), 2)
+
+    def test_detail_includes_parameters(self):
+        response = self.client.get(reverse('api:product-detail', args=[self.info_a.id]))
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertEqual(data['name'], 'Galaxy')
+        self.assertEqual(data['shop'], 'Shop A')
+        self.assertEqual(data['parameters'], [{'name': 'Color', 'value': 'Black'}])
+
+    def test_filter_by_shop(self):
+        response = self.client.get(reverse('api:product-list'), {'shop': self.shop_b.id})
+        results = response.json()
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]['shop'], 'Shop B')
+
+    def test_search_by_name(self):
+        response = self.client.get(reverse('api:product-list'), {'search': 'Galaxy'})
+        self.assertEqual(len(response.json()), 2)
+        response = self.client.get(reverse('api:product-list'), {'search': 'Nokia'})
+        self.assertEqual(len(response.json()), 0)

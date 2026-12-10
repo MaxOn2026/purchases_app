@@ -1,11 +1,12 @@
 from django.shortcuts import render
+from rest_framework import viewsets
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework_simplejwt.views import TokenObtainPairView
 
-from .models import ConfirmEmailToken
-from .serializers import ConfirmEmailSerializer, RegisterSerializer
+from .models import ConfirmEmailToken, ProductInfo
+from .serializers import ConfirmEmailSerializer, ProductInfoSerializer, RegisterSerializer
 
 
 @api_view(['GET'])
@@ -56,4 +57,14 @@ def me(request):
         "last_name": user.last_name,
         "type": user.type,
     })
+
+
+class ProductInfoViewSet(viewsets.ReadOnlyModelViewSet):
+    queryset = ProductInfo.objects.select_related('product__category', 'shop').prefetch_related(
+        'product_parameters__parameter',
+    )
+    serializer_class = ProductInfoSerializer
+    permission_classes = [IsAuthenticated]
+    filterset_fields = ('shop', 'product__category', 'price')
+    search_fields = ('product__name', 'model')
 

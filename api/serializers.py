@@ -2,7 +2,7 @@ from django.contrib.auth.password_validation import validate_password
 from django.core.mail import send_mail
 from rest_framework import serializers
 
-from .models import ConfirmEmailToken, User
+from .models import ConfirmEmailToken, ProductInfo, ProductParameter, User
 
 
 class RegisterSerializer(serializers.ModelSerializer):
@@ -22,6 +22,28 @@ class RegisterSerializer(serializers.ModelSerializer):
             recipient_list=[user.email],
         )
         return user
+
+
+class ProductParameterSerializer(serializers.ModelSerializer):
+    name = serializers.CharField(source='parameter.name', read_only=True)
+
+    class Meta:
+        model = ProductParameter
+        fields = ('name', 'value')
+
+
+class ProductInfoSerializer(serializers.ModelSerializer):
+    name = serializers.CharField(source='product.name', read_only=True)
+    category = serializers.CharField(source='product.category.name', read_only=True)
+    shop = serializers.CharField(source='shop.name', read_only=True)
+    parameters = ProductParameterSerializer(source='product_parameters', many=True, read_only=True)
+
+    class Meta:
+        model = ProductInfo
+        fields = (
+            'id', 'name', 'category', 'shop', 'model', 'description',
+            'quantity', 'price', 'price_rrc', 'parameters',
+        )
 
 
 class ConfirmEmailSerializer(serializers.Serializer):
