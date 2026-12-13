@@ -2,7 +2,7 @@ from django.contrib.auth.password_validation import validate_password
 from django.core.mail import send_mail
 from rest_framework import serializers
 
-from .models import ConfirmEmailToken, ProductInfo, ProductParameter, User
+from .models import ConfirmEmailToken, Order, OrderItem, ProductInfo, ProductParameter, Shop, User
 
 
 class RegisterSerializer(serializers.ModelSerializer):
@@ -44,6 +44,34 @@ class ProductInfoSerializer(serializers.ModelSerializer):
             'id', 'name', 'category', 'shop', 'model', 'description',
             'quantity', 'price', 'price_rrc', 'parameters',
         )
+
+
+class ShopStateSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Shop
+        fields = ('state',)
+
+
+class ShopOrderItemSerializer(serializers.ModelSerializer):
+    name = serializers.CharField(source='product_info.product.name', read_only=True)
+    price = serializers.IntegerField(source='product_info.price', read_only=True)
+
+    class Meta:
+        model = OrderItem
+        fields = ('id', 'name', 'price', 'quantity')
+
+
+class ShopOrderSerializer(serializers.ModelSerializer):
+    items = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Order
+        fields = ('id', 'dt', 'state', 'items')
+
+    def get_items(self, order):
+        shop = self.context['shop']
+        items = order.ordered_items.filter(product_info__shop=shop).select_related('product_info__product')
+        return ShopOrderItemSerializer(items, many=True).data
 
 
 class ConfirmEmailSerializer(serializers.Serializer):

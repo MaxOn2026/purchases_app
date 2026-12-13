@@ -1,7 +1,10 @@
 from django.urls import include, path
 from rest_framework.routers import DefaultRouter
 from rest_framework_simplejwt.views import TokenRefreshView, TokenVerifyView
-from .views import confirm_email, hello_world, me, register, CustomTokenObtainPairView, ProductInfoViewSet
+from .views import (
+    confirm_email, hello_world, me, register, CustomTokenObtainPairView, ProductInfoViewSet,
+    shop_orders, update_shop_state, upload_price,
+)
 
 
 router = DefaultRouter()
@@ -25,4 +28,9 @@ urlpatterns = [
 
     # Current user info (requires JWT in Authorization header)
     path('me/', me, name='me'),
+
+    # Supplier endpoints (requires a user with type='shop' linked to a Shop)
+    path('shop/state/', update_shop_state, name='shop_state'),
+    path('shop/price/', upload_price, name='shop_price'),
+    path('shop/orders/', shop_orders, name='shop_orders'),
 ]

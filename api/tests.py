@@ -1,5 +1,6 @@
 from django.core import mail
 from django.core.cache import cache
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase
 from django.urls import reverse
 from django_rest_passwordreset.models import ResetPasswordToken
@@ -7,7 +8,7 @@ from rest_framework.request import Request
 from rest_framework.test import APIRequestFactory, force_authenticate
 
 from api.models import (
-    Category, ConfirmEmailToken, Parameter, Product, ProductInfo, ProductParameter, Shop, User,
+    Category, ConfirmEmailToken, Order, OrderItem, Parameter, Product, ProductInfo, ProductParameter, Shop, User,
 )
 from api.permissions import IsShop
 
@@ -246,3 +247,99 @@ class ProductCatalogTest(TestCase):
         self.assertEqual(len(response.json()), 2)
         response = self.client.get(reverse('api:product-list'), {'search': 'Nokia'})
         self.assertEqual(len(response.json()), 0)
+
+
+class SupplierEndpointsTest(TestCase):
+    def setUp(self):
+        self.supplier = User.objects.create_user(
+            email='supplier@example.com', password='StrongPass123!', is_active=True, type='shop',
+        )
+        self.shop = Shop.objects.create(name='Shop A', user=self.supplier)
+        self.buyer = User.objects.create_user(
+            email='buyer@example.com', password='StrongPass123!', is_active=True, type='buyer',
+        )
+        self.client.force_login(self.supplier)
+
+    def test_supplier_can_toggle_shop_state(self):
+        response = self.client.patch(
+            reverse('api:shop_state'), {'state': False}, content_type='application/json',
+        )
+        self.assertEqual(response.status_code, 200)
+        self.shop.refresh_from_db()
+        self.assertFalse(self.shop.state)
+
+    def test_buyer_cannot_toggle_shop_state(self):
+        self.client.force_login(self.buyer)
+        response = self.client.patch(
+            reverse('api:shop_state'), {'state': False}, content_type='application/json',
+        )
+        self.assertEqual(response.status_code, 403)
+        self.shop.refresh_from_db()
+        self.assertTrue(self.shop.state)
+
+    def test_supplier_without_shop_gets_error(self):
+        orphan = User.objects.create_user(
+            email='orphan@example.com', password='StrongPass123!', is_active=True, type='shop',
+        )
+        self.client.force_login(orphan)
+        response = self.client.patch(
+            reverse('api:shop_state'), {'state': False}, content_type='application/json',
+        )
+        self.assertEqual(response.status_code, 400)
+
+    def test_supplier_uploads_price_file(self):
+        yaml_content = (
+            b'shop: Shop A\n'
+            b'categories:\n'
+            b'  - id: 1\n'
+            b'    name: Phones\n'
+            b'goods:\n'
+            b'  - id: 10\n'
+            b'    category: 1\n'
+            b'    name: Galaxy\n'
+            b'    price: 100\n'
+            b'    price_rrc: 120\n'
+            b'    quantity: 5\n'
+        )
+        upload = SimpleUploadedFile('price.yaml', yaml_content, content_type='application/x-yaml')
+        response = self.client.post(reverse('api:shop_price'), {'file': upload})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()['goods'], 1)
+        self.assertTrue(ProductInfo.objects.filter(shop=self.shop, external_id=10).exists())
+
+    def test_upload_without_file_returns_400(self):
+        response = self.client.post(reverse('api:shop_price'), {})
+        self.assertEqual(response.status_code, 400)
+
+    def test_upload_with_invalid_yaml_returns_400(self):
+        upload = SimpleUploadedFile('bad.yaml', b'shop: [unclosed', content_type='application/x-yaml')
+        response = self.client.post(reverse('api:shop_price'), {'file': upload})
+        self.assertEqual(response.status_code, 400)
+
+    def test_orders_show_only_own_shop_items(self):
+        category = Category.objects.create(name='Phones')
+        product = Product.objects.create(name='Galaxy', category=category)
+        other_shop = Shop.objects.create(name='Shop B')
+        mine = ProductInfo.objects.create(
+            product=product, shop=self.shop, external_id=1, quantity=5, price=100, price_rrc=120,
+        )
+        theirs = ProductInfo.objects.create(
+            product=product, shop=other_shop, external_id=2, quantity=5, price=90, price_rrc=120,
+        )
+        order = Order.objects.create(user=self.buyer, state='new')
+        OrderItem.objects.create(order=order, product_info=mine, quantity=2)
+        OrderItem.objects.create(order=order, product_info=theirs, quantity=3)
+        Order.objects.create(user=self.buyer, state='basket')
+
+        response = self.client.get(reverse('api:shop_orders'))
+        self.assertEqual(response.status_code, 200)
+        orders = response.json()
+        self.assertEqual(len(orders), 1)
+        self.assertEqual(orders[0]['id'], order.id)
+        self.assertEqual(len(orders[0]['items']), 1)
+        self.assertEqual(orders[0]['items'][0]['quantity'], 2)
+
+    def test_buyer_cannot_see_shop_orders(self):
+        self.client.force_login(self.buyer)
+        response = self.client.get(reverse('api:shop_orders'))
+        self.assertEqual(response.status_code, 403)
