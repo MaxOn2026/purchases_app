@@ -2,7 +2,7 @@ from django.contrib.auth.password_validation import validate_password
 from django.core.mail import send_mail
 from rest_framework import serializers
 
-from .models import ConfirmEmailToken, Order, OrderItem, ProductInfo, ProductParameter, Shop, User
+from .models import ConfirmEmailToken, Contact, Order, OrderItem, ProductInfo, ProductParameter, Shop, User
 
 
 class RegisterSerializer(serializers.ModelSerializer):
@@ -72,6 +72,34 @@ class ShopOrderSerializer(serializers.ModelSerializer):
         shop = self.context['shop']
         items = order.ordered_items.filter(product_info__shop=shop).select_related('product_info__product')
         return ShopOrderItemSerializer(items, many=True).data
+
+
+class BasketItemSerializer(serializers.ModelSerializer):
+    name = serializers.CharField(source='product_info.product.name', read_only=True)
+    shop = serializers.CharField(source='product_info.shop.name', read_only=True)
+    price = serializers.IntegerField(source='product_info.price', read_only=True)
+
+    class Meta:
+        model = OrderItem
+        fields = ('id', 'product_info', 'name', 'shop', 'price', 'quantity')
+
+
+class BasketAddSerializer(serializers.Serializer):
+    product_info = serializers.PrimaryKeyRelatedField(queryset=ProductInfo.objects.all())
+    quantity = serializers.IntegerField(min_value=1)
+
+
+class BasketQuantitySerializer(serializers.Serializer):
+    quantity = serializers.IntegerField(min_value=1)
+
+
+class ContactSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Contact
+        fields = (
+            'id', 'first_name', 'last_name', 'middle_name', 'email',
+            'city', 'street', 'house', 'structure', 'building', 'apartment', 'phone',
+        )
 
 
 class ConfirmEmailSerializer(serializers.Serializer):

@@ -1,15 +1,16 @@
 import yaml
 from django.shortcuts import render
-from rest_framework import viewsets, status
+from rest_framework import mixins, viewsets, status
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework_simplejwt.views import TokenObtainPairView
 
-from .models import ConfirmEmailToken, Order, ProductInfo, Shop
+from .models import ConfirmEmailToken, Contact, Order, OrderItem, ProductInfo, Shop
 from .permissions import IsShop
 from .serializers import (
-    ConfirmEmailSerializer, ProductInfoSerializer, RegisterSerializer,
+    BasketAddSerializer, BasketItemSerializer, BasketQuantitySerializer,
+    ConfirmEmailSerializer, ContactSerializer, ProductInfoSerializer, RegisterSerializer,
     ShopOrderSerializer, ShopStateSerializer,
 )
 from .services.import_data import ImportFailed, import_shop_data
@@ -137,3 +138,74 @@ def shop_orders(request):
     )
     serializer = ShopOrderSerializer(orders, many=True, context={'shop': shop})
     return Response(serializer.data)
+
+
+@api_view(['GET', 'POST'])
+@permission_classes([IsAuthenticated])
+def basket(request):
+    """GET returns the current basket; POST adds a product or increases its quantity."""
+    basket_order, _ = Order.objects.get_or_create(user=request.user, state='basket')
+
+    if request.method == 'GET':
+        items = basket_order.ordered_items.select_related('product_info__product', 'product_info__shop')
+        return Response(BasketItemSerializer(items, many=True).data)
+
+    serializer = BasketAddSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    product_info = serializer.validated_data['product_info']
+    quantity = serializer.validated_data['quantity']
+
+    item = OrderItem.objects.filter(order=basket_order, product_info=product_info).first()
+    current_quantity = item.quantity if item else 0
+    new_quantity = current_quantity + quantity
+    if new_quantity > product_info.quantity:
+        return Response(
+            {'error': f'Недостаточно товара на складе: доступно {product_info.quantity}'},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    if item is None:
+        item = OrderItem.objects.create(order=basket_order, product_info=product_info, quantity=new_quantity)
+    else:
+        item.quantity = new_quantity
+        item.save(update_fields=['quantity'])
+    return Response(BasketItemSerializer(item).data, status=status.HTTP_201_CREATED)
+
+
+class ContactViewSet(mixins.ListModelMixin, mixins.CreateModelMixin, mixins.DestroyModelMixin, viewsets.GenericViewSet):
+    """The current user's delivery addresses: list, create, delete."""
+    serializer_class = ContactSerializer
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        return Contact.objects.filter(user=self.request.user)
+
+    def perform_create(self, serializer):
+        serializer.save(user=self.request.user)
+
+
+@api_view(['PATCH', 'DELETE'])
+@permission_classes([IsAuthenticated])
+def basket_item(request, item_id):
+    """PATCH changes the quantity of a basket item; DELETE removes it."""
+    try:
+        item = OrderItem.objects.select_related('product_info').get(
+            id=item_id, order__user=request.user, order__state='basket',
+        )
+    except OrderItem.DoesNotExist:
+        return Response({'error': 'Позиция не найдена'}, status=status.HTTP_404_NOT_FOUND)
+
+    if request.method == 'DELETE':
+        item.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+    serializer = BasketQuantitySerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    quantity = serializer.validated_data['quantity']
+    if quantity > item.product_info.quantity:
+        return Response(
+            {'error': f'Недостаточно товара на складе: доступно {item.product_info.quantity}'},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    item.quantity = quantity
+    item.save(update_fields=['quantity'])
+    return Response(BasketItemSerializer(item).data)

@@ -205,6 +205,7 @@ class Contact(models.Model):
     first_name = models.CharField(max_length=150, verbose_name='Имя', blank=False)
     last_name = models.CharField(max_length=150, verbose_name='Фамилия', blank=False)
     middle_name = models.CharField(max_length=150, verbose_name='Отчество', blank=True)
+    email = models.EmailField(verbose_name='Email', blank=True)
 
     city = models.CharField(max_length=50, verbose_name='Город')
     street = models.CharField(max_length=100, verbose_name='Улица')

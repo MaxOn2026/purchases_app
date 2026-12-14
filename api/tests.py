@@ -8,7 +8,7 @@ from rest_framework.request import Request
 from rest_framework.test import APIRequestFactory, force_authenticate
 
 from api.models import (
-    Category, ConfirmEmailToken, Order, OrderItem, Parameter, Product, ProductInfo, ProductParameter, Shop, User,
+    Category, ConfirmEmailToken, Contact, Order, OrderItem, Parameter, Product, ProductInfo, ProductParameter, Shop, User,
 )
 from api.permissions import IsShop
 
@@ -343,3 +343,143 @@ class SupplierEndpointsTest(TestCase):
         self.client.force_login(self.buyer)
         response = self.client.get(reverse('api:shop_orders'))
         self.assertEqual(response.status_code, 403)
+
+
+class BasketTest(TestCase):
+    def setUp(self):
+        self.buyer = User.objects.create_user(
+            email='buyer@example.com', password='StrongPass123!', is_active=True, type='buyer',
+        )
+        self.other_buyer = User.objects.create_user(
+            email='other@example.com', password='StrongPass123!', is_active=True, type='buyer',
+        )
+        shop = Shop.objects.create(name='Shop A')
+        category = Category.objects.create(name='Phones')
+        product = Product.objects.create(name='Galaxy', category=category)
+        self.info = ProductInfo.objects.create(
+            product=product, shop=shop, external_id=1, quantity=5, price=100, price_rrc=120,
+        )
+        self.client.force_login(self.buyer)
+
+    def _add(self, quantity):
+        return self.client.post(
+            reverse('api:basket'),
+            {'product_info': self.info.id, 'quantity': quantity},
+            content_type='application/json',
+        )
+
+    def test_add_creates_basket_and_item(self):
+        response = self._add(2)
+        self.assertEqual(response.status_code, 201)
+        basket = Order.objects.get(user=self.buyer, state='basket')
+        self.assertEqual(basket.ordered_items.get().quantity, 2)
+
+    def test_add_same_product_increases_quantity(self):
+        self._add(2)
+        self._add(1)
+        item = OrderItem.objects.get(product_info=self.info)
+        self.assertEqual(item.quantity, 3)
+        self.assertEqual(Order.objects.filter(user=self.buyer, state='basket').count(), 1)
+
+    def test_add_more_than_stock_returns_400(self):
+        response = self._add(6)
+        self.assertEqual(response.status_code, 400)
+        self.assertFalse(OrderItem.objects.exists())
+
+    def test_add_sum_over_stock_returns_400(self):
+        self._add(4)
+        response = self._add(2)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(OrderItem.objects.get(product_info=self.info).quantity, 4)
+
+    def test_get_returns_basket_items(self):
+        self._add(2)
+        response = self.client.get(reverse('api:basket'))
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertEqual(len(data), 1)
+        self.assertEqual(data[0]['name'], 'Galaxy')
+        self.assertEqual(data[0]['quantity'], 2)
+
+    def test_patch_changes_quantity(self):
+        self._add(1)
+        item = OrderItem.objects.get(product_info=self.info)
+        response = self.client.patch(
+            reverse('api:basket_item', args=[item.id]), {'quantity': 4}, content_type='application/json',
+        )
+        self.assertEqual(response.status_code, 200)
+        item.refresh_from_db()
+        self.assertEqual(item.quantity, 4)
+
+    def test_patch_over_stock_returns_400(self):
+        self._add(1)
+        item = OrderItem.objects.get(product_info=self.info)
+        response = self.client.patch(
+            reverse('api:basket_item', args=[item.id]), {'quantity': 9}, content_type='application/json',
+        )
+        self.assertEqual(response.status_code, 400)
+
+    def test_delete_removes_item(self):
+        self._add(1)
+        item = OrderItem.objects.get(product_info=self.info)
+        response = self.client.delete(reverse('api:basket_item', args=[item.id]))
+        self.assertEqual(response.status_code, 204)
+        self.assertFalse(OrderItem.objects.filter(id=item.id).exists())
+
+    def test_cannot_modify_other_users_item(self):
+        self._add(1)
+        item = OrderItem.objects.get(product_info=self.info)
+        self.client.force_login(self.other_buyer)
+        response = self.client.patch(
+            reverse('api:basket_item', args=[item.id]), {'quantity': 2}, content_type='application/json',
+        )
+        self.assertEqual(response.status_code, 404)
+        response = self.client.delete(reverse('api:basket_item', args=[item.id]))
+        self.assertEqual(response.status_code, 404)
+        self.assertTrue(OrderItem.objects.filter(id=item.id).exists())
+
+
+class ContactTest(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(
+            email='buyer@example.com', password='StrongPass123!', is_active=True, type='buyer',
+        )
+        self.other = User.objects.create_user(
+            email='other@example.com', password='StrongPass123!', is_active=True, type='buyer',
+        )
+        self.client.force_login(self.user)
+        self.payload = {
+            'first_name': 'Ivan', 'last_name': 'Petrov', 'email': 'ivan@example.com',
+            'city': 'Moscow', 'street': 'Lenina', 'house': '1', 'phone': '+70000000000',
+        }
+
+    def test_create_binds_contact_to_current_user(self):
+        response = self.client.post(reverse('api:contact-list'), self.payload, content_type='application/json')
+        self.assertEqual(response.status_code, 201)
+        contact = Contact.objects.get()
+        self.assertEqual(contact.user, self.user)
+        self.assertEqual(contact.email, 'ivan@example.com')
+
+    def test_create_ignores_user_from_body(self):
+        payload = {**self.payload, 'user': self.other.id}
+        self.client.post(reverse('api:contact-list'), payload, content_type='application/json')
+        self.assertEqual(Contact.objects.get().user, self.user)
+
+    def test_list_shows_only_own_contacts(self):
+        Contact.objects.create(user=self.user, **self.payload)
+        Contact.objects.create(user=self.other, **self.payload)
+        response = self.client.get(reverse('api:contact-list'))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(response.json()), 1)
+
+    def test_delete_own_contact(self):
+        contact = Contact.objects.create(user=self.user, **self.payload)
+        response = self.client.delete(reverse('api:contact-detail', args=[contact.id]))
+        self.assertEqual(response.status_code, 204)
+        self.assertFalse(Contact.objects.filter(id=contact.id).exists())
+
+    def test_cannot_delete_other_users_contact(self):
+        contact = Contact.objects.create(user=self.other, **self.payload)
+        response = self.client.delete(reverse('api:contact-detail', args=[contact.id]))
+        self.assertEqual(response.status_code, 404)
+        self.assertTrue(Contact.objects.filter(id=contact.id).exists())
