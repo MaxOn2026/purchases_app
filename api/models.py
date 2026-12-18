@@ -229,9 +229,10 @@ class Order(models.Model):
                             on_delete=models.CASCADE)
     dt = models.DateTimeField(auto_now_add=True)
     state = models.CharField(verbose_name='Статус', choices=STATE_CHOICES, max_length=15)
+    # При удалении адреса заказ сохраняется, а ссылка на адрес обнуляется
     contact = models.ForeignKey(Contact, verbose_name='Контакт',
                                 blank=True, null=True,
-                                on_delete=models.CASCADE)
+                                on_delete=models.SET_NULL)
 
     class Meta:
         verbose_name = 'Заказ'
