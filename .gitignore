@@ -14,3 +14,9 @@ wheels/
 .gigacode/
 GIGACODE.md
 help/
+
+# Local agent and planning files
+AGENTS.md
+PLAN.md
+planning/
+PROJECT_STATE.md
