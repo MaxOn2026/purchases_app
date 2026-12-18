@@ -1,3 +1,7 @@
+import smtplib
+from unittest.mock import patch
+
+from django.conf import settings
 from django.core import mail
 from django.core.cache import cache
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -11,6 +15,10 @@ from api.models import (
     Category, ConfirmEmailToken, Contact, Order, OrderItem, Parameter, Product, ProductInfo, ProductParameter, Shop, User,
 )
 from api.permissions import IsShop
+from api.serializers import (
+    BasketItemSerializer, OrderConfirmSerializer, OrderDetailSerializer,
+    OrderItemSerializer, OrderListSerializer, OrderStateSerializer,
+)
 
 
 class LoginTest(TestCase):
@@ -483,3 +491,381 @@ class ContactTest(TestCase):
         response = self.client.delete(reverse('api:contact-detail', args=[contact.id]))
         self.assertEqual(response.status_code, 404)
         self.assertTrue(Contact.objects.filter(id=contact.id).exists())
+
+
+class ContactDeleteTest(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(
+            email='buyer@example.com', password='StrongPass123!', is_active=True, type='buyer',
+        )
+        self.contact = Contact.objects.create(
+            user=self.user, first_name='Ivan', last_name='Petrov', email='ivan@example.com',
+            city='Moscow', street='Lenina', house='1', phone='+70000000000',
+        )
+        shop = Shop.objects.create(name='Shop A')
+        category = Category.objects.create(name='Phones')
+        product = Product.objects.create(name='Galaxy', category=category)
+        self.info = ProductInfo.objects.create(
+            product=product, shop=shop, external_id=1, quantity=5, price=100, price_rrc=120,
+        )
+        self.client.force_login(self.user)
+
+    def test_delete_contact_keeps_order_and_clears_contact(self):
+        # Заказ с адресом должен пережить удаление адреса (on_delete=SET_NULL)
+        order = Order.objects.create(user=self.user, state='new', contact=self.contact)
+        OrderItem.objects.create(order=order, product_info=self.info, quantity=1)
+        response = self.client.delete(reverse('api:contact-detail', args=[self.contact.id]))
+        self.assertEqual(response.status_code, 204)
+        self.assertFalse(Contact.objects.filter(id=self.contact.id).exists())
+        order.refresh_from_db()
+        self.assertIsNone(order.contact)
+        self.assertEqual(order.ordered_items.count(), 1)
+
+
+class OrderItemSerializerTest(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(
+            email='buyer@example.com', password='StrongPass123!', is_active=True, type='buyer',
+        )
+        shop = Shop.objects.create(name='Shop A')
+        category = Category.objects.create(name='Phones')
+        product = Product.objects.create(name='Galaxy', category=category)
+        self.info = ProductInfo.objects.create(
+            product=product, shop=shop, external_id=1, quantity=5, price=100, price_rrc=120,
+        )
+        self.order = Order.objects.create(user=self.user, state='new')
+        self.item = OrderItem.objects.create(order=self.order, product_info=self.info, quantity=3)
+
+    def test_order_item_fields_and_sum(self):
+        data = OrderItemSerializer(self.item).data
+        self.assertEqual(data['name'], 'Galaxy')
+        self.assertEqual(data['shop'], 'Shop A')
+        self.assertEqual(data['price'], 100)
+        self.assertEqual(data['quantity'], 3)
+        self.assertEqual(data['sum'], 300)
+
+    def test_basket_item_has_product_info_and_sum(self):
+        data = BasketItemSerializer(self.item).data
+        self.assertEqual(data['product_info'], self.info.id)
+        self.assertEqual(data['sum'], 300)
+
+
+class OrderConfirmSerializerTest(TestCase):
+    def setUp(self):
+        self.factory = APIRequestFactory()
+        self.user = User.objects.create_user(
+            email='buyer@example.com', password='StrongPass123!', is_active=True, type='buyer',
+        )
+        self.other = User.objects.create_user(
+            email='other@example.com', password='StrongPass123!', is_active=True, type='buyer',
+        )
+        shop = Shop.objects.create(name='Shop A')
+        category = Category.objects.create(name='Phones')
+        product = Product.objects.create(name='Galaxy', category=category)
+        self.info = ProductInfo.objects.create(
+            product=product, shop=shop, external_id=1, quantity=5, price=100, price_rrc=120,
+        )
+        self.basket = Order.objects.create(user=self.user, state='basket')
+        OrderItem.objects.create(order=self.basket, product_info=self.info, quantity=2)
+        self.contact = Contact.objects.create(
+            user=self.user, first_name='Ivan', last_name='Petrov', email='ivan@example.com',
+            city='Moscow', street='Lenina', house='1', phone='+70000000000',
+        )
+        self.other_contact = Contact.objects.create(
+            user=self.other, first_name='Oleg', last_name='Sidorov', email='oleg@example.com',
+            city='Kazan', street='Pushkina', house='2', phone='+71111111111',
+        )
+
+    def _validate(self, user, basket_id, contact_id):
+        django_request = self.factory.post('/')
+        force_authenticate(django_request, user=user)
+        serializer = OrderConfirmSerializer(
+            data={'basket_id': basket_id, 'contact_id': contact_id},
+            context={'request': Request(django_request)},
+        )
+        return serializer.is_valid(), serializer
+
+    def test_valid_data_passes(self):
+        is_valid, serializer = self._validate(self.user, self.basket.id, self.contact.id)
+        self.assertTrue(is_valid, serializer.errors)
+        self.assertEqual(serializer.validated_data['basket'], self.basket)
+        self.assertEqual(serializer.validated_data['contact'], self.contact)
+
+    def test_empty_basket_is_rejected(self):
+        self.basket.ordered_items.all().delete()
+        is_valid, serializer = self._validate(self.user, self.basket.id, self.contact.id)
+        self.assertFalse(is_valid)
+        self.assertIn('basket_id', serializer.errors)
+
+    def test_foreign_contact_is_rejected(self):
+        is_valid, serializer = self._validate(self.user, self.basket.id, self.other_contact.id)
+        self.assertFalse(is_valid)
+        self.assertIn('contact_id', serializer.errors)
+
+    def test_foreign_basket_is_rejected(self):
+        is_valid, serializer = self._validate(self.other, self.basket.id, self.contact.id)
+        self.assertFalse(is_valid)
+        self.assertIn('basket_id', serializer.errors)
+
+    def test_not_enough_stock_is_rejected(self):
+        # Остаток уменьшился после добавления в корзину
+        self.info.quantity = 1
+        self.info.save(update_fields=['quantity'])
+        is_valid, serializer = self._validate(self.user, self.basket.id, self.contact.id)
+        self.assertFalse(is_valid)
+        self.assertIn('basket_id', serializer.errors)
+        self.assertIn('Galaxy', str(serializer.errors['basket_id']))
+
+
+class OrderListSerializerTest(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(
+            email='buyer@example.com', password='StrongPass123!', is_active=True, type='buyer',
+        )
+        shop = Shop.objects.create(name='Shop A')
+        category = Category.objects.create(name='Phones')
+        product = Product.objects.create(name='Galaxy', category=category)
+        self.info = ProductInfo.objects.create(
+            product=product, shop=shop, external_id=1, quantity=5, price=100, price_rrc=120,
+        )
+        self.order = Order.objects.create(user=self.user, state='new')
+        OrderItem.objects.create(order=self.order, product_info=self.info, quantity=2)
+
+    def test_list_fields_and_display_state(self):
+        data = OrderListSerializer(self.order).data
+        self.assertEqual(set(data), {'id', 'dt', 'state', 'total_price'})
+        self.assertEqual(data['state'], 'Новый')
+        self.assertEqual(data['total_price'], 200)
+
+    def test_detail_contains_items_and_contact(self):
+        contact = Contact.objects.create(
+            user=self.user, first_name='Ivan', last_name='Petrov', email='ivan@example.com',
+            city='Moscow', street='Lenina', house='1', phone='+70000000000',
+        )
+        self.order.contact = contact
+        self.order.save(update_fields=['contact'])
+        data = OrderDetailSerializer(self.order).data
+        self.assertEqual(len(data['items']), 1)
+        self.assertEqual(data['items'][0]['sum'], 200)
+        self.assertEqual(data['contact']['city'], 'Moscow')
+
+
+class OrderStateSerializerTest(TestCase):
+    def test_valid_state_is_accepted(self):
+        serializer = OrderStateSerializer(data={'state': 'sent'})
+        self.assertTrue(serializer.is_valid(), serializer.errors)
+
+    def test_basket_state_is_rejected(self):
+        serializer = OrderStateSerializer(data={'state': 'basket'})
+        self.assertFalse(serializer.is_valid())
+        self.assertIn('state', serializer.errors)
+
+    def test_unknown_state_is_rejected_with_russian_message(self):
+        serializer = OrderStateSerializer(data={'state': 'unknown'})
+        self.assertFalse(serializer.is_valid())
+        self.assertIn('Недопустимый статус', str(serializer.errors['state']))
+class OrderConfirmTest(TestCase):
+    def setUp(self):
+        self.buyer = User.objects.create_user(
+            email='buyer@example.com', password='StrongPass123!', is_active=True, type='buyer',
+        )
+        self.other = User.objects.create_user(
+            email='other@example.com', password='StrongPass123!', is_active=True, type='buyer',
+        )
+        shop = Shop.objects.create(name='Shop A')
+        category = Category.objects.create(name='Phones')
+        product = Product.objects.create(name='Galaxy', category=category)
+        self.info = ProductInfo.objects.create(
+            product=product, shop=shop, external_id=1, quantity=5, price=100, price_rrc=120,
+        )
+        self.contact = Contact.objects.create(
+            user=self.buyer, first_name='Ivan', last_name='Petrov', email='ivan@example.com',
+            city='Moscow', street='Lenina', house='1', phone='+70000000000',
+        )
+        self.basket = Order.objects.create(user=self.buyer, state='basket')
+        OrderItem.objects.create(order=self.basket, product_info=self.info, quantity=2)
+        self.client.force_login(self.buyer)
+
+    def _confirm(self, basket_id, contact_id):
+        return self.client.post(
+            reverse('api:order'),
+            {'basket_id': basket_id, 'contact_id': contact_id},
+            content_type='application/json',
+        )
+
+    def test_confirm_sets_state_contact_and_decreases_stock(self):
+        response = self._confirm(self.basket.id, self.contact.id)
+        self.assertEqual(response.status_code, 201)
+        self.basket.refresh_from_db()
+        self.assertEqual(self.basket.state, 'new')
+        self.assertEqual(self.basket.contact, self.contact)
+        self.info.refresh_from_db()
+        self.assertEqual(self.info.quantity, 3)
+        self.assertEqual(response.json()['warnings'], [])
+
+    def test_confirm_sends_customer_and_admin_emails(self):
+        self._confirm(self.basket.id, self.contact.id)
+        self.assertEqual(len(mail.outbox), 2)
+        self.assertEqual(mail.outbox[0].to, ['buyer@example.com'])
+        self.assertEqual(mail.outbox[1].to, [settings.ADMIN_EMAIL])
+
+    def test_empty_basket_returns_400(self):
+        self.basket.ordered_items.all().delete()
+        response = self._confirm(self.basket.id, self.contact.id)
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('error', response.json())
+
+    def test_foreign_contact_returns_400(self):
+        other_contact = Contact.objects.create(
+            user=self.other, first_name='Oleg', last_name='Sidorov', email='oleg@example.com',
+            city='Kazan', street='Pushkina', house='2', phone='+71111111111',
+        )
+        response = self._confirm(self.basket.id, other_contact.id)
+        self.assertEqual(response.status_code, 400)
+        self.basket.refresh_from_db()
+        self.assertEqual(self.basket.state, 'basket')
+
+    def test_not_enough_stock_returns_400_and_keeps_basket(self):
+        self.info.quantity = 1
+        self.info.save(update_fields=['quantity'])
+        response = self._confirm(self.basket.id, self.contact.id)
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('Galaxy', response.json()['error'])
+        self.basket.refresh_from_db()
+        self.assertEqual(self.basket.state, 'basket')
+        self.info.refresh_from_db()
+        self.assertEqual(self.info.quantity, 1)
+        self.assertEqual(len(mail.outbox), 0)
+
+    def test_mail_failure_keeps_order_and_returns_warnings(self):
+        # Ошибка отправки не откатывает заказ; клиент получает список предупреждений
+        with patch('api.services.orders.send_mail', side_effect=smtplib.SMTPException('down')):
+            response = self._confirm(self.basket.id, self.contact.id)
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(len(response.json()['warnings']), 2)
+        self.basket.refresh_from_db()
+        self.assertEqual(self.basket.state, 'new')
+
+    def test_anonymous_user_is_denied(self):
+        self.client.logout()
+        response = self._confirm(self.basket.id, self.contact.id)
+        self.assertEqual(response.status_code, 401)
+
+
+
+class OrderListTest(TestCase):
+    def setUp(self):
+        self.buyer = User.objects.create_user(
+            email='buyer@example.com', password='StrongPass123!', is_active=True, type='buyer',
+        )
+        self.other = User.objects.create_user(
+            email='other@example.com', password='StrongPass123!', is_active=True, type='buyer',
+        )
+        shop = Shop.objects.create(name='Shop A')
+        category = Category.objects.create(name='Phones')
+        product = Product.objects.create(name='Galaxy', category=category)
+        self.info = ProductInfo.objects.create(
+            product=product, shop=shop, external_id=1, quantity=5, price=100, price_rrc=120,
+        )
+        Order.objects.create(user=self.buyer, state='basket')
+        self.order = Order.objects.create(user=self.buyer, state='new')
+        OrderItem.objects.create(order=self.order, product_info=self.info, quantity=2)
+        Order.objects.create(user=self.other, state='new')
+        self.client.force_login(self.buyer)
+
+    def test_list_excludes_basket_and_other_users(self):
+        response = self.client.get(reverse('api:order'))
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertEqual(len(data), 1)
+        self.assertEqual(data[0]['id'], self.order.id)
+        self.assertEqual(data[0]['state'], 'Новый')
+        self.assertEqual(data[0]['total_price'], 200)
+
+    def test_anonymous_user_is_denied(self):
+        self.client.logout()
+        response = self.client.get(reverse('api:order'))
+        self.assertEqual(response.status_code, 401)
+
+
+class OrderDetailTest(TestCase):
+    def setUp(self):
+        self.buyer = User.objects.create_user(
+            email='buyer@example.com', password='StrongPass123!', is_active=True, type='buyer',
+        )
+        self.other = User.objects.create_user(
+            email='other@example.com', password='StrongPass123!', is_active=True, type='buyer',
+        )
+        shop = Shop.objects.create(name='Shop A')
+        category = Category.objects.create(name='Phones')
+        product = Product.objects.create(name='Galaxy', category=category)
+        self.info = ProductInfo.objects.create(
+            product=product, shop=shop, external_id=1, quantity=5, price=100, price_rrc=120,
+        )
+        self.contact = Contact.objects.create(
+            user=self.buyer, first_name='Ivan', last_name='Petrov', email='ivan@example.com',
+            city='Moscow', street='Lenina', house='1', phone='+70000000000',
+        )
+        self.order = Order.objects.create(user=self.buyer, state='new', contact=self.contact)
+        OrderItem.objects.create(order=self.order, product_info=self.info, quantity=2)
+        self.foreign_order = Order.objects.create(user=self.other, state='new')
+        self.client.force_login(self.buyer)
+
+    def test_detail_returns_items_and_contact(self):
+        response = self.client.get(reverse('api:order_detail', args=[self.order.id]))
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertEqual(data['items'][0]['name'], 'Galaxy')
+        self.assertEqual(data['items'][0]['sum'], 200)
+        self.assertEqual(data['contact']['city'], 'Moscow')
+
+    def test_foreign_order_returns_404(self):
+        response = self.client.get(reverse('api:order_detail', args=[self.foreign_order.id]))
+        self.assertEqual(response.status_code, 404)
+
+    def test_basket_order_returns_404(self):
+        basket = Order.objects.create(user=self.buyer, state='basket')
+        response = self.client.get(reverse('api:order_detail', args=[basket.id]))
+        self.assertEqual(response.status_code, 404)
+
+
+class OrderStateTest(TestCase):
+    def setUp(self):
+        self.buyer = User.objects.create_user(
+            email='buyer@example.com', password='StrongPass123!', is_active=True, type='buyer',
+        )
+        self.admin = User.objects.create_user(
+            email='admin@example.com', password='StrongPass123!', is_active=True, type='buyer',
+            is_staff=True,
+        )
+        self.order = Order.objects.create(user=self.buyer, state='new')
+
+    def _patch(self, state):
+        return self.client.patch(
+            reverse('api:order_detail', args=[self.order.id]),
+            {'state': state},
+            content_type='application/json',
+        )
+
+    def test_buyer_cannot_change_state(self):
+        self.client.force_login(self.buyer)
+        response = self._patch('sent')
+        self.assertEqual(response.status_code, 403)
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.state, 'new')
+
+    def test_admin_changes_state(self):
+        self.client.force_login(self.admin)
+        response = self._patch('sent')
+        self.assertEqual(response.status_code, 200)
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.state, 'sent')
+
+    def test_admin_invalid_state_returns_400(self):
+        self.client.force_login(self.admin)
+        response = self._patch('basket')
+        self.assertEqual(response.status_code, 400)
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.state, 'new')
+
+
