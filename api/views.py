@@ -7,7 +7,7 @@ from rest_framework.response import Response
 from rest_framework_simplejwt.views import TokenObtainPairView
 
 from .models import ConfirmEmailToken, Contact, Order, OrderItem, ProductInfo, Shop
-from .permissions import IsShop
+from .permissions import IsAdminOrReadOnly, IsShop
 from .serializers import (
     BasketAddSerializer, BasketItemSerializer, BasketQuantitySerializer,
     ConfirmEmailSerializer, ContactSerializer, OrderConfirmSerializer, OrderDetailSerializer,
@@ -204,13 +204,9 @@ def order(request):
 
 
 @api_view(['GET', 'PATCH'])
-@permission_classes([IsAuthenticated])
+@permission_classes([IsAdminOrReadOnly])
 def order_detail(request, order_id):
     """GET returns one of the user's orders; PATCH changes its status (administrators only)."""
-    if request.method == 'PATCH' and not request.user.is_staff:
-        # Покупатель получает 403, а не 404, чтобы понимать причину отказа
-        return Response({'error': 'Недостаточно прав для смены статуса'}, status=status.HTTP_403_FORBIDDEN)
-
     orders = Order.objects.exclude(state='basket')
     if request.method == 'GET':
         # Чтение доступно только владельцу; администратор меняет статус любого заказа

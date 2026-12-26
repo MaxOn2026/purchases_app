@@ -14,7 +14,7 @@ from rest_framework.test import APIRequestFactory, force_authenticate
 from api.models import (
     Category, ConfirmEmailToken, Contact, Order, OrderItem, Parameter, Product, ProductInfo, ProductParameter, Shop, User,
 )
-from api.permissions import IsShop
+from api.permissions import IsAdminOrReadOnly, IsShop
 from api.serializers import (
     BasketItemSerializer, OrderConfirmSerializer, OrderDetailSerializer,
     OrderItemSerializer, OrderListSerializer, OrderStateSerializer,
@@ -205,6 +205,39 @@ class IsShopPermissionTest(TestCase):
     def test_shop_is_allowed(self):
         request = self._make_request(self.shop_user)
         self.assertTrue(IsShop().has_permission(request, None))
+
+
+class IsAdminOrReadOnlyPermissionTest(TestCase):
+    def setUp(self):
+        self.factory = APIRequestFactory()
+        self.buyer_user = User.objects.create_user(
+            email='buyer@example.com', password='StrongPass123!', is_active=True, type='buyer',
+        )
+        self.admin_user = User.objects.create_user(
+            email='admin@example.com', password='StrongPass123!', is_active=True, type='buyer', is_staff=True,
+        )
+
+    def _make_request(self, method, user=None):
+        django_request = getattr(self.factory, method)('/')
+        if user is not None:
+            force_authenticate(django_request, user=user)
+        return Request(django_request)
+
+    def test_anonymous_user_is_denied(self):
+        request = self._make_request('get')
+        self.assertFalse(IsAdminOrReadOnly().has_permission(request, None))
+
+    def test_buyer_can_read(self):
+        request = self._make_request('get', self.buyer_user)
+        self.assertTrue(IsAdminOrReadOnly().has_permission(request, None))
+
+    def test_buyer_cannot_change(self):
+        request = self._make_request('patch', self.buyer_user)
+        self.assertFalse(IsAdminOrReadOnly().has_permission(request, None))
+
+    def test_admin_can_change(self):
+        request = self._make_request('patch', self.admin_user)
+        self.assertTrue(IsAdminOrReadOnly().has_permission(request, None))
 
 
 class ProductCatalogTest(TestCase):
@@ -851,6 +884,13 @@ class OrderStateTest(TestCase):
         self.client.force_login(self.buyer)
         response = self._patch('sent')
         self.assertEqual(response.status_code, 403)
+        self.assertIn('Недостаточно прав', response.json()['detail'])
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.state, 'new')
+
+    def test_anonymous_cannot_change_state(self):
+        response = self._patch('sent')
+        self.assertEqual(response.status_code, 401)
         self.order.refresh_from_db()
         self.assertEqual(self.order.state, 'new')
 
