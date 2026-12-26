@@ -11,7 +11,7 @@ Backend сервиса автоматизации закупок для розн
 - JWT-аутентификация: `djangorestframework-simplejwt`; сессии оставлены для админки
 - `django-filter` и `SearchFilter` — фильтрация и поиск в каталоге
 - `django-rest-passwordreset` — сброс пароля по email
-- `PyYAML` — импорт прайс-листов поставщиков
+- `PyYAML` — импорт и экспорт прайс-листов поставщиков
 - SQLite (`db.sqlite3`)
 
 ## Требования
@@ -37,6 +37,24 @@ API доступен по адресу `http://127.0.0.1:8000/api/`, админ�
 Формат YAML-файла показан в `data/shop1.yaml`: ключи `shop`, `categories` (`id`, `name`) и
 `goods` (`id`, `category`, `model`, `name`, `price`, `price_rrc`, `quantity`, `parameters`).
 Повторный импорт обновляет существующие категории и товары (`get_or_create` и `update_or_create`).
+
+## Экспорт прайса
+
+Прайс магазина выгружается в YAML командой управления. Формат совпадает с форматом импорта,
+поэтому файл можно снова загрузить через `import_shop_data` или `POST /api/shop/price/`:
+
+```bash
+.venv/bin/python manage.py export_shop_data "Связной"                     # YAML в стандартный вывод
+.venv/bin/python manage.py export_shop_data "Связной" data/svyaznoy.yaml  # запись в файл
+```
+
+- выгружаются только товары указанного магазина, порядок — по `external_id`;
+- категории нумеруются заново (`1`, `2`, ...): внешних id категорий в БД нет;
+- `model`, `name`, `price`, `price_rrc`, `quantity` и характеристики (`parameters`) берутся из БД,
+  кириллица записывается в YAML без экранирования;
+- без второго аргумента YAML печатается в стандартный вывод, с файлом печатается строка
+  «Экспортировано товаров: N → путь»;
+- если магазина с таким названием нет или название неоднозначно, команда завершается ошибкой.
 
 ## Переменные окружения
 
@@ -266,7 +284,8 @@ curl -X POST http://127.0.0.1:8000/api/shop/price/ \
 с throttling, права доступа (`IsShop`, `IsAdminOrReadOnly`), каталог с фильтрами и поиском,
 корзину, адреса доставки, подтверждение заказа (включая сбой почты), список, детали и смену
 статуса заказа, уведомление клиента о смене статуса, админский доступ к заказам, складу
-и Django admin, загрузку прайса и сохранение заказа при удалении адреса.
+и Django admin, загрузку прайса, экспорт прайса в YAML с повторным импортом (round-trip)
+и сохранение заказа при удалении адреса.
 
 ### Структура проекта
 
@@ -277,8 +296,9 @@ curl -X POST http://127.0.0.1:8000/api/shop/price/ \
 - `api/views.py` — представления, `api/urls.py` — маршруты;
 - `api/permissions.py` — классы прав `IsShop`, `IsAdminOrReadOnly`, `IsAdminOrderStateOrReadOnly`;
 - `api/admin.py` — админка Django: склад, заказы, пользователи;
-- `api/services/import_data.py` — импорт прайса, `api/services/orders.py` — подтверждение заказа, письма и уведомление о смене статуса;
-- `api/management/commands/import_shop_data.py` — команда импорта YAML;
+- `api/services/import_data.py` — импорт прайса, `api/services/export_data.py` — экспорт прайса в YAML,
+  `api/services/orders.py` — подтверждение заказа, письма и уведомление о смене статуса;
+- `api/management/commands/import_shop_data.py` и `export_shop_data.py` — команды импорта и экспорта YAML;
 - `api/signals.py` — письмо со сбросом пароля;
 - `api/tests.py` — тесты;
 - `data/shop1.yaml` — пример прайса поставщика.

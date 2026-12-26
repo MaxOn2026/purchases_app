@@ -1,11 +1,17 @@
+import io
+import os
 import smtplib
+import tempfile
 from unittest.mock import patch
 
+import yaml
 from django.conf import settings
 from django.contrib import admin
 from django.core import mail
 from django.core.cache import cache
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.core.management import call_command
+from django.core.management.base import CommandError
 from django.test import Client, TestCase
 from django.urls import reverse
 from django_rest_passwordreset.models import ResetPasswordToken
@@ -20,6 +26,8 @@ from api.serializers import (
     BasketItemSerializer, OrderConfirmSerializer, OrderDetailSerializer,
     OrderItemSerializer, OrderListSerializer, OrderStateSerializer,
 )
+from api.services.export_data import dump_shop_data, export_shop_data
+from api.services.import_data import import_shop_data
 
 
 class LoginTest(TestCase):
@@ -1354,5 +1362,121 @@ class EndToEndScenarioTest(TestCase):
         )
         self.assertEqual(detail['contact']['city'], 'Москва')
         self.assertEqual(detail['total_price'], 221500)
+
+
+class ExportShopDataServiceTest(TestCase):
+    """Экспорт прайса: состав выгрузки, пустой магазин и повторный импорт (round-trip)."""
+
+    def setUp(self):
+        self.shop = Shop.objects.create(name='Shop A')
+        self.other_shop = Shop.objects.create(name='Shop B')
+        phones = Category.objects.create(name='Смартфоны')
+        accessories = Category.objects.create(name='Аксессуары')
+        phone = Product.objects.create(name='Galaxy', category=phones)
+        charger = Product.objects.create(name='Зарядка', category=accessories)
+        self.phone_info = ProductInfo.objects.create(
+            product=phone, shop=self.shop, external_id=10, model='galaxy-s20',
+            quantity=5, price=100, price_rrc=120,
+        )
+        self.charger_info = ProductInfo.objects.create(
+            product=charger, shop=self.shop, external_id=11, quantity=7, price=20, price_rrc=30,
+        )
+        # Товар другого магазина в выгрузку попасть не должен
+        ProductInfo.objects.create(
+            product=phone, shop=self.other_shop, external_id=20, quantity=1, price=90, price_rrc=120,
+        )
+        color = Parameter.objects.create(name='Цвет')
+        ProductParameter.objects.create(product_info=self.phone_info, parameter=color, value='черный')
+
+    def test_export_contains_shop_categories_and_goods(self):
+        data = export_shop_data(self.shop)
+        self.assertEqual(data['shop'], 'Shop A')
+        # Категории нумеруются заново: id в YAML — 1, 2, ... в порядке появления товаров
+        self.assertEqual(data['categories'], [
+            {'id': 1, 'name': 'Смартфоны'},
+            {'id': 2, 'name': 'Аксессуары'},
+        ])
+
+        # Товары только этого магазина, порядок по external_id
+        self.assertEqual([good['id'] for good in data['goods']], [10, 11])
+        first = data['goods'][0]
+        self.assertEqual(first['name'], 'Galaxy')
+        self.assertEqual(first['model'], 'galaxy-s20')
+        self.assertEqual(first['price'], 100)
+        self.assertEqual(first['price_rrc'], 120)
+        self.assertEqual(first['quantity'], 5)
+        self.assertEqual(first['category'], 1)
+        self.assertEqual(first['parameters'], {'Цвет': 'черный'})
+        self.assertEqual(data['goods'][1]['category'], 2)
+
+    def test_export_of_empty_shop_is_empty(self):
+        empty_shop = Shop.objects.create(name='Empty')
+        data = export_shop_data(empty_shop)
+        self.assertEqual(data, {'shop': 'Empty', 'categories': [], 'goods': []})
+
+    def test_exported_yaml_imports_back_without_changes(self):
+        text = dump_shop_data(export_shop_data(self.shop))
+        # Кириллица в YAML не экранируется
+        self.assertIn('Смартфоны', text)
+
+        # Повторный импорт выгрузки не создаёт дублей и сохраняет остатки, цены и характеристики
+        result = import_shop_data(yaml.safe_load(text), self.shop)
+        self.assertEqual(result.goods, 2)
+        self.assertEqual(result.warnings, [])
+        self.assertEqual(ProductInfo.objects.filter(shop=self.shop).count(), 2)
+        self.phone_info.refresh_from_db()
+        self.assertEqual(self.phone_info.quantity, 5)
+        self.assertEqual(self.phone_info.price, 100)
+        product_parameter = self.phone_info.product_parameters.get()
+        self.assertEqual(product_parameter.parameter.name, 'Цвет')
+        self.assertEqual(product_parameter.value, 'черный')
+
+        # Тот же YAML загружается и в другой магазин
+        new_shop = Shop.objects.create(name='Shop C')
+        import_shop_data(yaml.safe_load(text), new_shop)
+        self.assertEqual(ProductInfo.objects.filter(shop=new_shop).count(), 2)
+
+
+class ExportShopDataCommandTest(TestCase):
+    """Команда export_shop_data: вывод в stdout, запись в файл и ошибки магазина."""
+
+    def setUp(self):
+        self.shop = Shop.objects.create(name='Shop A')
+        category = Category.objects.create(name='Смартфоны')
+        product = Product.objects.create(name='Galaxy', category=category)
+        ProductInfo.objects.create(
+            product=product, shop=self.shop, external_id=10, quantity=5, price=100, price_rrc=120,
+        )
+
+    def test_command_prints_yaml_to_stdout(self):
+        out = io.StringIO()
+        call_command('export_shop_data', 'Shop A', stdout=out)
+        data = yaml.safe_load(out.getvalue())
+        self.assertEqual(data['shop'], 'Shop A')
+        self.assertEqual(data['categories'], [{'id': 1, 'name': 'Смартфоны'}])
+        self.assertEqual(data['goods'][0]['id'], 10)
+        self.assertEqual(data['goods'][0]['name'], 'Galaxy')
+
+    def test_command_writes_yaml_file(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            path = os.path.join(tmp_dir, 'shop_a.yaml')
+            out = io.StringIO()
+            call_command('export_shop_data', 'Shop A', path, stdout=out)
+            self.assertIn('Экспортировано товаров: 1', out.getvalue())
+            with open(path, encoding='utf-8') as f:
+                data = yaml.safe_load(f.read())
+        self.assertEqual(data['shop'], 'Shop A')
+        self.assertEqual(data['goods'][0]['id'], 10)
+
+    def test_unknown_shop_raises_command_error(self):
+        with self.assertRaises(CommandError):
+            call_command('export_shop_data', 'Нет такого магазина', stdout=io.StringIO())
+
+    def test_duplicate_shop_name_raises_command_error(self):
+        Shop.objects.create(name='Shop A')
+        with self.assertRaises(CommandError):
+            call_command('export_shop_data', 'Shop A', stdout=io.StringIO())
+
+
 
 
