@@ -1,0 +1,15 @@
+# Локальное окружение и служебные файлы не нужны в образе
+.venv/
+.git/
+.gitignore
+.idea/
+.gigacode/
+help/
+planning/
+AGENTS.md
+PLAN.md
+PROJECT_STATE.md
+.env
+db.sqlite3
+__pycache__/
+*.py[cod]

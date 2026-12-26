@@ -1,0 +1,51 @@
+# Запуск сервиса в контейнерах: web (Django), worker (Celery) и redis (брокер).
+#
+#   docker compose up --build
+#
+# web и worker собираются из одного Dockerfile и различаются только командой.
+# Файл базы SQLite лежит в томе sqlite_data и сохраняется между запусками.
+
+# Общие переменные окружения для web и worker (YAML-якорь).
+x-app-environment: &app-environment
+  DJANGO_DEBUG: "1"
+  DJANGO_ALLOWED_HOSTS: localhost,127.0.0.1
+  DJANGO_SQLITE_PATH: /app/db/db.sqlite3
+  CELERY_TASK_ALWAYS_EAGER: "0"
+  CELERY_BROKER_URL: redis://redis:6379/0
+  CELERY_RESULT_BACKEND: redis://redis:6379/1
+  EMAIL_BACKEND: django.core.mail.backends.console.EmailBackend
+
+services:
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  web:
+    build: .
+    environment: *app-environment
+    # Миграции применяются при каждом старте: на существующей базе это безопасно
+    command: sh -c "python manage.py migrate --noinput && python manage.py runserver 0.0.0.0:8000"
+    ports:
+      - "8000:8000"
+    volumes:
+      - sqlite_data:/app/db
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  worker:
+    build: .
+    environment: *app-environment
+    command: celery -A purchases worker --loglevel=info
+    volumes:
+      - sqlite_data:/app/db
+    depends_on:
+      redis:
+        condition: service_healthy
+
+volumes:
+  sqlite_data:

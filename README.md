@@ -1,6 +1,6 @@
 # purchases_app
 
-Backend сервиса автоматизации закупок для розничной сети. Всё взаимодействие идёт через REST API:
+Backend сервис автоматизации закупок для розничной сети. Всё взаимодействие идёт через REST API:
 покупатели собирают корзину, выбирают адрес доставки и оформляют заказы, поставщики загружают
 прайс-листы в YAML и управляют приёмом заказов, администратор меняет статусы заказов.
 
@@ -19,6 +19,7 @@ Backend сервиса автоматизации закупок для розн
 
 - Python 3.14
 - менеджер зависимостей [uv](https://docs.astral.sh/uv/)
+- Docker с плагином Compose — необязательно, для запуска в контейнерах (см. «Запуск в Docker»)
 
 ## Установка и запуск
 
@@ -38,6 +39,35 @@ API доступен по адресу `http://127.0.0.1:8000/api/`, админ�
 Формат YAML-файла показан в `data/shop1.yaml`: ключи `shop`, `categories` (`id`, `name`) и
 `goods` (`id`, `category`, `model`, `name`, `price`, `price_rrc`, `quantity`, `parameters`).
 Повторный импорт обновляет существующие категории и товары (`get_or_create` и `update_or_create`).
+
+## Запуск в Docker
+
+В корне проекта лежат `Dockerfile` (образ на `python:3.14-slim`, зависимости ставятся через `uv`
+по `uv.lock`) и `docker-compose.yml` с тремя сервисами: `web` (Django), `worker` (Celery) и
+`redis` (брокер). Нужен установленный Docker с плагином Compose (`docker compose version`).
+
+```bash
+docker compose up --build                                    # собрать образ и запустить сервисы
+docker compose exec web python manage.py createsuperuser     # администратор для /admin/
+docker compose exec web python manage.py import_shop_data data/shop1.yaml  # пример прайса
+docker compose logs worker                                   # письма и задачи Celery
+docker compose down                                          # остановить (том с базой сохраняется)
+```
+
+- API — `http://127.0.0.1:8000/api/`, админка — `http://127.0.0.1:8000/admin/`;
+- `web` при старте применяет миграции (`manage.py migrate --noinput`) и запускает `runserver`
+  на `0.0.0.0:8000`; это режим разработки (`DJANGO_DEBUG=1`), поэтому статика админки отдаётся
+  без дополнительной настройки;
+- `worker` выполняет задачи `send_email` и `do_import`: в compose включена настоящая очередь
+  (`CELERY_TASK_ALWAYS_EAGER=0`), брокер — `redis://redis:6379/0`, результаты — база 1;
+- файл SQLite лежит в томе `sqlite_data`, путь к нему задаёт `DJANGO_SQLITE_PATH=/app/db/db.sqlite3`:
+  пользователи, товары и заказы сохраняются между запусками, а `docker compose down -v` удаляет
+  и базу;
+- письма по умолчанию печатаются в лог контейнера (консольный `EMAIL_BACKEND`) — смотрите
+  `docker compose logs worker`; для реальной отправки задайте переменные `EMAIL_*`
+  в `docker-compose.yml`;
+- порт Redis (6379) не публикуется, снаружи открыт только `8000`;
+- в образ не попадают `.venv`, `db.sqlite3` и служебные файлы — они перечислены в `.dockerignore`.
 
 ## Экспорт прайса
 
@@ -89,6 +119,7 @@ export CELERY_TASK_ALWAYS_EAGER=0
 | `DJANGO_SECRET_KEY` | небезопасный ключ для разработки из `settings.py` | секретный ключ Django; в продакшене обязателен |
 | `DJANGO_DEBUG` | `True` | режим отладки; истина — `1`, `true`, `yes`, `on` |
 | `DJANGO_ALLOWED_HOSTS` | пусто | разрешённые хосты через запятую |
+| `DJANGO_SQLITE_PATH` | `db.sqlite3` в корне проекта | путь к файлу базы SQLite (в Docker — файл в томе) |
 | `EMAIL_BACKEND` | `django.core.mail.backends.console.EmailBackend` | бэкенд отправки писем |
 | `EMAIL_HOST` | `localhost` | хост SMTP-сервера |
 | `EMAIL_PORT` | `25` | порт SMTP-сервера |
