@@ -1,11 +1,11 @@
 import smtplib
 
 from django.conf import settings
-from django.core.mail import send_mail
 from django.db import transaction
 from django.db.models import F
 
 from api.models import STATE_CHOICES, ProductInfo
+from api.tasks import send_email
 
 
 class OrderFailed(Exception):
@@ -42,7 +42,7 @@ def _send_order_emails(order_id, customer_email, customer_text, invoice_text):
     """
     errors = []
     try:
-        send_mail(
+        send_email.delay(
             subject=f'Подтверждение заказа №{order_id}',
             message=customer_text,
             from_email=None,
@@ -51,7 +51,7 @@ def _send_order_emails(order_id, customer_email, customer_text, invoice_text):
     except (smtplib.SMTPException, OSError) as e:
         errors.append(f'Письмо клиенту не отправлено: {e}')
     try:
-        send_mail(
+        send_email.delay(
             subject=f'Накладная по заказу №{order_id}',
             message=invoice_text,
             from_email=None,
@@ -146,7 +146,7 @@ def notify_state_changed(order, old_state, new_state):
     if old_state == new_state:
         return []
     try:
-        send_mail(
+        send_email.delay(
             subject=f'Статус заказа №{order.id} изменён',
             message=_format_state_change(order.id, old_state, new_state),
             from_email=None,

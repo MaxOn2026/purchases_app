@@ -1,11 +1,18 @@
+import yaml
 from django import forms
+from django.conf import settings
 from django.contrib import admin, messages
+from django.shortcuts import redirect
+from django.template.response import TemplateResponse
+from django.urls import path
 
 from .models import (
     Category, ConfirmEmailToken, Contact, Order, OrderItem, Parameter, Product, ProductInfo,
     ProductParameter, Shop, User,
 )
+from .services.import_data import ImportFailed
 from .services.orders import notify_state_changed
+from .tasks import do_import
 
 
 class UserCreationForm(forms.ModelForm):
@@ -90,12 +97,93 @@ class UserAdmin(admin.ModelAdmin):
         return super().get_form(request, obj, change=change, **kwargs)
 
 
+class ImportPriceForm(forms.Form):
+    """Форма запуска импорта прайса из админки: магазин и YAML-файл."""
+    shop = forms.ModelChoiceField(queryset=Shop.objects.all(), label='Магазин')
+    yaml_file = forms.FileField(label='Файл прайса (YAML)')
+
+
 @admin.register(Shop)
 class ShopAdmin(admin.ModelAdmin):
-    """Магазины: статус приёма заказов и привязанный пользователь-поставщик."""
+    """Магазины: статус приёма заказов, привязанный пользователь и импорт прайса из админки."""
     list_display = ('name', 'url', 'user', 'state')
     list_filter = ('state',)
     search_fields = ('name',)
+    change_list_template = 'admin/api/shop/change_list.html'
+
+    def get_urls(self):
+        # Своя страница импорта: /admin/api/shop/import/ (ссылка есть на списке магазинов)
+        custom_urls = [
+            path('import/', self.admin_site.admin_view(self.import_price), name='api_shop_import_price'),
+        ]
+        return custom_urls + super().get_urls()
+
+    def import_price(self, request):
+        """
+        Импорт прайса из YAML-файла через Celery-задачу do_import.
+
+        В eager-режиме (по умолчанию) импорт выполняется сразу и администратор видит итог;
+        при запущенном брокере задача ставится в очередь и страница показывает её id.
+        """
+        if request.method == 'POST':
+            form = ImportPriceForm(request.POST, request.FILES)
+            if form.is_valid():
+                shop = form.cleaned_data['shop']
+                try:
+                    yaml_text = form.cleaned_data['yaml_file'].read().decode('utf-8')
+                except UnicodeDecodeError:
+                    messages.error(request, 'Файл прайса должен быть в кодировке UTF-8')
+                else:
+                    error = self._validate_price_yaml(yaml_text, shop)
+                    if error:
+                        messages.error(request, error)
+                    else:
+                        self._run_import(request, shop, yaml_text)
+                        return redirect('admin:api_shop_import_price')
+        else:
+            form = ImportPriceForm()
+
+        context = {
+            **self.admin_site.each_context(request),
+            'title': 'Импорт прайса',
+            'form': form,
+            'opts': self.model._meta,
+        }
+        return TemplateResponse(request, 'admin/api/shop/import_price.html', context)
+
+    @staticmethod
+    def _validate_price_yaml(yaml_text, shop):
+        """Проверяет YAML до постановки задачи. Возвращает текст ошибки или None."""
+        try:
+            data = yaml.safe_load(yaml_text)
+        except yaml.YAMLError as e:
+            return f'Некорректный YAML: {e}'
+        if not isinstance(data, dict):
+            return 'YAML должен содержать словарь на верхнем уровне'
+        file_shop = data.get('shop')
+        if file_shop and file_shop != shop.name:
+            return f'В файле указан магазин «{file_shop}», а выбран «{shop.name}»'
+        return None
+
+    @staticmethod
+    def _run_import(request, shop, yaml_text):
+        """Ставит задачу импорта и показывает администратору итог импорта или id задачи."""
+        try:
+            task = do_import.delay(shop.id, yaml_text)
+        except ImportFailed as e:
+            messages.error(request, f'Импорт не выполнен: {e}')
+            return
+        if settings.CELERY_TASK_ALWAYS_EAGER:
+            # Задача выполнена сразу, поэтому результат уже доступен
+            result = task.result
+            messages.success(
+                request,
+                f'Импорт выполнен: категорий — {result["categories"]}, товаров — {result["goods"]}',
+            )
+            for warning in result['warnings']:
+                messages.warning(request, warning)
+        else:
+            messages.success(request, f'Задача импорта поставлена в очередь (id: {task.id})')
 
 
 @admin.register(Category)

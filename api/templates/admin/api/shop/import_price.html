@@ -1,0 +1,24 @@
+{% extends "admin/base_site.html" %}
+{% block title %}Импорт прайса{% endblock %}
+{% block breadcrumbs %}
+  <div class="breadcrumbs">
+    <a href="{% url 'admin:index' %}">Начало</a>
+    &rsaquo; <a href="{% url 'admin:app_list' app_label='api' %}">Api</a>
+    &rsaquo; <a href="{% url 'admin:api_shop_changelist' %}">Магазины</a>
+    &rsaquo; Импорт прайса
+  </div>
+{% endblock %}
+{% block content %}
+  <h1>Импорт прайса из YAML</h1>
+  <p>
+    Файл импортируется фоновой задачей <code>do_import</code>. Формат файла тот же,
+    что у команды <code>import_shop_data</code> (например, <code>data/shop1.yaml</code>).
+  </p>
+  <form method="post" enctype="multipart/form-data">
+    {% csrf_token %}
+    {{ form.as_p }}
+    <div class="submit-row">
+      <input type="submit" class="default" value="Импортировать">
+    </div>
+  </form>
+{% endblock %}

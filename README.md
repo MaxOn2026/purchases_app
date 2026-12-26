@@ -12,6 +12,7 @@ Backend сервиса автоматизации закупок для розн
 - `django-filter` и `SearchFilter` — фильтрация и поиск в каталоге
 - `django-rest-passwordreset` — сброс пароля по email
 - `PyYAML` — импорт и экспорт прайс-листов поставщиков
+- `Celery` с брокером Redis — фоновые задачи: отправка писем и импорт прайса из админки
 - SQLite (`db.sqlite3`)
 
 ## Требования
@@ -56,6 +57,28 @@ API доступен по адресу `http://127.0.0.1:8000/api/`, админ�
   «Экспортировано товаров: N → путь»;
 - если магазина с таким названием нет или название неоднозначно, команда завершается ошибкой.
 
+## Асинхронные задачи (Celery)
+
+Письма (`send_email`) и импорт прайса из админки (`do_import`) выполняются задачами Celery
+(`api/tasks.py`). По умолчанию включён eager-режим: задачи выполняются сразу в том же процессе,
+поэтому для разработки и тестов Redis и воркер не нужны (`CELERY_TASK_ALWAYS_EAGER=1`).
+
+Чтобы задачи выполнялись через очередь:
+
+```bash
+sudo apt install redis-server                  # или: docker run -p 6379:6379 redis
+export CELERY_TASK_ALWAYS_EAGER=0
+.venv/bin/celery -A purchases worker -l info   # воркер в отдельном терминале
+```
+
+- брокер — Redis (`CELERY_BROKER_URL`, по умолчанию `redis://localhost:6379/0`),
+  результаты — база 1 (`CELERY_RESULT_BACKEND`);
+- сообщения и результаты сериализуются в JSON, аргументы задач — только простые типы;
+- страница импорта прайса в админке (`/admin/api/shop/import/`) в eager-режиме сразу показывает
+  число импортированных категорий и товаров, а при работе через очередь — id поставленной задачи;
+- при ошибке SMTP в eager-режиме исключение доходит до вызывающего кода, поэтому ответы API
+  по-прежнему содержат поле `warnings`; при работе через очередь ошибка остаётся в логе воркера.
+
 ## Переменные окружения
 
 Настройки читаются из переменных окружения (`purchases/settings.py`). Значения по умолчанию
@@ -74,6 +97,9 @@ API доступен по адресу `http://127.0.0.1:8000/api/`, админ�
 | `EMAIL_USE_TLS` | `False` | использовать TLS для SMTP |
 | `DEFAULT_FROM_EMAIL` | `noreply@purchases.local` | адрес отправителя писем |
 | `ADMIN_EMAIL` | `admin@purchases.local` | получатель накладной по заказу |
+| `CELERY_BROKER_URL` | `redis://localhost:6379/0` | брокер задач Celery |
+| `CELERY_RESULT_BACKEND` | `redis://localhost:6379/1` | хранилище результатов задач |
+| `CELERY_TASK_ALWAYS_EAGER` | `True` | выполнять задачи синхронно, без брокера и воркера |
 
 Пример настроек для продакшена:
 
@@ -261,7 +287,10 @@ curl -X POST http://127.0.0.1:8000/api/shop/price/ \
 - заказы: смена статуса в карточке `Order` отправляет клиенту такое же письмо, как
   `PATCH /api/order/<id>/`; при ошибке почты администратор видит предупреждение, статус сохраняется;
 - пользователи: в карточке задаются пароль, тип и `is_staff`; при создании `username`
-  заполняется из email.
+  заполняется из email;
+- импорт прайса: страница «Импорт прайса» (`/admin/api/shop/import/`, ссылка есть в списке
+  магазинов) загружает YAML-файл задачей `do_import`; YAML проверяется до постановки задачи
+  (синтаксис, словарь на верхнем уровне, совпадение поля `shop` с выбранным магазином).
 
 ### Формат ошибок
 
@@ -284,22 +313,25 @@ curl -X POST http://127.0.0.1:8000/api/shop/price/ \
 с throttling, права доступа (`IsShop`, `IsAdminOrReadOnly`), каталог с фильтрами и поиском,
 корзину, адреса доставки, подтверждение заказа (включая сбой почты), список, детали и смену
 статуса заказа, уведомление клиента о смене статуса, админский доступ к заказам, складу
-и Django admin, загрузку прайса, экспорт прайса в YAML с повторным импортом (round-trip)
-и сохранение заказа при удалении адреса.
+и Django admin, загрузку прайса, экспорт прайса в YAML с повторным импортом (round-trip),
+сохранение заказа при удалении адреса, а также задачи Celery (`send_email`, `do_import`)
+и страницу импорта прайса в админке.
 
 ### Структура проекта
 
-- `purchases/` — настройки (`settings.py`) и корневые маршруты;
+- `purchases/` — настройки (`settings.py`), корневые маршруты и конфигурация Celery (`celery.py`);
 - `api/models.py` — `User`, `Shop`, `Category`, `Product`, `ProductInfo`, `Parameter`,
   `ProductParameter`, `Contact`, `Order`, `OrderItem`, `ConfirmEmailToken`;
 - `api/serializers.py` — сериализаторы запросов и ответов;
 - `api/views.py` — представления, `api/urls.py` — маршруты;
 - `api/permissions.py` — классы прав `IsShop`, `IsAdminOrReadOnly`, `IsAdminOrderStateOrReadOnly`;
-- `api/admin.py` — админка Django: склад, заказы, пользователи;
+- `api/admin.py` — админка Django: склад, заказы, пользователи, импорт прайса из YAML;
+- `api/tasks.py` — задачи Celery `send_email` и `do_import`;
+- `api/templates/admin/api/shop/` — шаблоны страницы импорта прайса;
 - `api/services/import_data.py` — импорт прайса, `api/services/export_data.py` — экспорт прайса в YAML,
   `api/services/orders.py` — подтверждение заказа, письма и уведомление о смене статуса;
 - `api/management/commands/import_shop_data.py` и `export_shop_data.py` — команды импорта и экспорта YAML;
-- `api/signals.py` — письмо со сбросом пароля;
+- `api/signals.py` — письмо со сбросом пароля (через задачу `send_email`);
 - `api/tests.py` — тесты;
 - `data/shop1.yaml` — пример прайса поставщика.
 

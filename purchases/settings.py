@@ -179,3 +179,21 @@ EMAIL_HOST_PASSWORD = os.environ.get('EMAIL_HOST_PASSWORD', '')
 EMAIL_USE_TLS = env_bool('EMAIL_USE_TLS', False)
 DEFAULT_FROM_EMAIL = os.environ.get('DEFAULT_FROM_EMAIL', 'noreply@purchases.local')
 ADMIN_EMAIL = os.environ.get('ADMIN_EMAIL', 'admin@purchases.local')
+
+
+# Celery
+# https://docs.celeryq.dev/en/stable/userguide/configuration.html
+# Брокер по умолчанию — Redis. По умолчанию задачи выполняются синхронно (eager):
+# разработка и тесты не требуют Redis и воркера. Для настоящей очереди задайте
+# CELERY_TASK_ALWAYS_EAGER=0 и запустите воркер: .venv/bin/celery -A purchases worker -l info
+
+CELERY_BROKER_URL = os.environ.get('CELERY_BROKER_URL', 'redis://localhost:6379/0')
+CELERY_RESULT_BACKEND = os.environ.get('CELERY_RESULT_BACKEND', 'redis://localhost:6379/1')
+CELERY_TASK_ALWAYS_EAGER = env_bool('CELERY_TASK_ALWAYS_EAGER', True)
+# В eager-режиме исключение задачи доходит до вызывающего кода, как при обычном вызове функции
+CELERY_TASK_EAGER_PROPAGATES = True
+# Сообщения очереди передаются в JSON: в аргументах задач только простые типы
+CELERY_ACCEPT_CONTENT = ['json']
+CELERY_TASK_SERIALIZER = 'json'
+CELERY_RESULT_SERIALIZER = 'json'
+CELERY_TIMEZONE = TIME_ZONE

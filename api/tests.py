@@ -28,6 +28,7 @@ from api.serializers import (
 )
 from api.services.export_data import dump_shop_data, export_shop_data
 from api.services.import_data import import_shop_data
+from api.tasks import do_import, send_email
 
 
 class LoginTest(TestCase):
@@ -781,7 +782,7 @@ class OrderConfirmTest(TestCase):
 
     def test_mail_failure_keeps_order_and_returns_warnings(self):
         # Ошибка отправки не откатывает заказ; клиент получает список предупреждений
-        with patch('api.services.orders.send_mail', side_effect=smtplib.SMTPException('down')):
+        with patch('api.tasks.send_mail', side_effect=smtplib.SMTPException('down')):
             response = self._confirm(self.basket.id, self.contact.id)
         self.assertEqual(response.status_code, 201)
         self.assertEqual(len(response.json()['warnings']), 2)
@@ -957,7 +958,7 @@ class OrderStateNotificationTest(TestCase):
 
     def test_mail_failure_keeps_state_and_returns_warnings(self):
         self.client.force_login(self.admin)
-        with patch('api.services.orders.send_mail', side_effect=smtplib.SMTPException('down')):
+        with patch('api.tasks.send_mail', side_effect=smtplib.SMTPException('down')):
             response = self._patch('sent')
         self.assertEqual(response.status_code, 200)
         self.assertEqual(len(response.json()['warnings']), 1)
@@ -1477,6 +1478,193 @@ class ExportShopDataCommandTest(TestCase):
         with self.assertRaises(CommandError):
             call_command('export_shop_data', 'Shop A', stdout=io.StringIO())
 
+PRICE_YAML_TEXT = """shop: Shop A
+categories:
+  - id: 1
+    name: Смартфоны
+goods:
+  - id: 10
+    category: 1
+    model: galaxy
+    name: Galaxy
+    price: 100
+    price_rrc: 120
+    quantity: 5
+    parameters:
+      "Цвет": чёрный
+"""
 
 
+class SendEmailTaskTest(TestCase):
+    """Celery-задача send_email: письмо уходит через send_mail, в eager-режиме ошибки видны вызывающему."""
+
+    def test_task_sends_email(self):
+        result = send_email.delay(subject='Тема', message='Текст', recipient_list=['buyer@example.com'])
+        self.assertEqual(result.get(), 1)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(mail.outbox[0].subject, 'Тема')
+        self.assertEqual(mail.outbox[0].to, ['buyer@example.com'])
+
+    def test_task_failure_propagates_in_eager_mode(self):
+        # В eager-режиме исключение задачи доходит до вызывающего кода,
+        # поэтому сервисы заказов по-прежнему возвращают ошибки в warnings
+        with patch('api.tasks.send_mail', side_effect=smtplib.SMTPException('down')):
+            with self.assertRaises(smtplib.SMTPException):
+                send_email.delay(subject='Тема', message='Текст', recipient_list=['buyer@example.com'])
+        self.assertEqual(len(mail.outbox), 0)
+
+
+class DoImportTaskTest(TestCase):
+    """Celery-задача do_import: импорт прайса из текста YAML и отчёт о результате."""
+
+    def setUp(self):
+        self.shop = Shop.objects.create(name='Shop A')
+
+    def test_task_imports_price(self):
+        result = do_import.delay(self.shop.id, PRICE_YAML_TEXT)
+        self.assertEqual(result.get(), {'categories': 1, 'goods': 1, 'warnings': []})
+        category = Category.objects.get(name='Смартфоны')
+        self.assertIn(self.shop, category.shops.all())
+        info = ProductInfo.objects.get(shop=self.shop, external_id=10)
+        self.assertEqual(info.product.name, 'Galaxy')
+        self.assertEqual(info.quantity, 5)
+        self.assertEqual(info.product_parameters.get().parameter.name, 'Цвет')
+
+    def test_task_reports_warnings_for_unknown_category(self):
+        yaml_text = """categories:
+  - id: 1
+    name: Смартфоны
+goods:
+  - id: 10
+    category: 99
+    name: Galaxy
+"""
+        result = do_import.delay(self.shop.id, yaml_text).get()
+        self.assertEqual(result['categories'], 1)
+        self.assertEqual(result['goods'], 0)
+        self.assertEqual(len(result['warnings']), 1)
+        self.assertIn('99', result['warnings'][0])
+        self.assertEqual(ProductInfo.objects.count(), 0)
+
+    def test_repeated_import_does_not_create_duplicates(self):
+        do_import.delay(self.shop.id, PRICE_YAML_TEXT)
+        result = do_import.delay(self.shop.id, PRICE_YAML_TEXT).get()
+        self.assertEqual(result['goods'], 1)
+        self.assertEqual(Product.objects.count(), 1)
+        self.assertEqual(ProductInfo.objects.count(), 1)
+
+    def test_unknown_shop_raises_does_not_exist(self):
+        with self.assertRaises(Shop.DoesNotExist):
+            do_import.delay(self.shop.id + 100, PRICE_YAML_TEXT)
+
+
+class AdminImportPriceViewTest(TestCase):
+    """Страница импорта прайса в админке магазина: доступ, импорт через задачу, ошибки YAML."""
+
+    def setUp(self):
+        self.admin = User.objects.create_superuser(email='root@example.com', password='StrongPass123!')
+        self.buyer = User.objects.create_user(
+            email='buyer@example.com', password='StrongPass123!', is_active=True, type='buyer',
+        )
+        self.shop = Shop.objects.create(name='Shop A')
+        self.url = reverse('admin:api_shop_import_price')
+
+    def _post(self, content, shop=None):
+        upload = SimpleUploadedFile('price.yaml', content)
+        return self.client.post(self.url, {'shop': (shop or self.shop).id, 'yaml_file': upload}, follow=True)
+
+    def test_anonymous_user_is_redirected_to_login(self):
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 302)
+        self.assertIn('/admin/login/', response['Location'])
+
+    def test_non_staff_user_has_no_access(self):
+        self.client.force_login(self.buyer)
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 302)
+        self.assertIn('/admin/login/', response['Location'])
+
+    def test_admin_opens_import_page(self):
+        self.client.force_login(self.admin)
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'Импорт прайса из YAML')
+        self.assertContains(response, 'yaml_file')
+
+    def test_change_list_has_import_link(self):
+        self.client.force_login(self.admin)
+        response = self.client.get('/admin/api/shop/')
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, self.url)
+
+    def test_import_runs_task_in_eager_mode(self):
+        self.client.force_login(self.admin)
+        response = self._post(PRICE_YAML_TEXT.encode('utf-8'))
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'Импорт выполнен: категорий — 1, товаров — 1')
+        info = ProductInfo.objects.get(shop=self.shop, external_id=10)
+        self.assertEqual(info.product.name, 'Galaxy')
+        self.assertEqual(info.quantity, 5)
+
+    def test_import_shows_warning_from_result(self):
+        self.client.force_login(self.admin)
+        yaml_text = 'categories:\n  - id: 1\n    name: Смартфоны\ngoods:\n  - id: 10\n    category: 99\n    name: Galaxy\n'
+        response = self._post(yaml_text.encode('utf-8'))
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'Импорт выполнен: категорий — 1, товаров — 0')
+        self.assertContains(response, '99')
+        self.assertEqual(ProductInfo.objects.count(), 0)
+
+    def test_invalid_yaml_shows_error(self):
+        self.client.force_login(self.admin)
+        response = self._post(b'shop: [unclosed')
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'Некорректный YAML')
+        self.assertEqual(ProductInfo.objects.count(), 0)
+
+    def test_non_mapping_yaml_shows_error(self):
+        self.client.force_login(self.admin)
+        response = self._post(b'- just\n- a list\n')
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'YAML должен содержать словарь на верхнем уровне')
+
+    def test_empty_file_is_rejected_by_form(self):
+        # Пустой файл не проходит валидацию FileField формы импорта
+        self.client.force_login(self.admin)
+        response = self._post(b'')
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('yaml_file', response.context['form'].errors)
+        self.assertEqual(ProductInfo.objects.count(), 0)
+
+    def test_whitespace_only_file_shows_error(self):
+        self.client.force_login(self.admin)
+        response = self._post(b'   \n')
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'YAML должен содержать словарь на верхнем уровне')
+        self.assertEqual(ProductInfo.objects.count(), 0)
+
+    def test_other_shop_in_file_shows_error(self):
+        self.client.force_login(self.admin)
+        other_shop = Shop.objects.create(name='Shop B')
+        response = self._post(PRICE_YAML_TEXT.encode('utf-8'), shop=other_shop)
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'В файле указан магазин «Shop A», а выбран «Shop B»')
+        self.assertEqual(ProductInfo.objects.count(), 0)
+
+    def test_non_utf8_file_shows_error(self):
+        self.client.force_login(self.admin)
+        response = self._post('shop: Магазин'.encode('cp1251'))
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'должен быть в кодировке UTF-8')
+        self.assertEqual(ProductInfo.objects.count(), 0)
+
+    def test_import_failure_shows_error(self):
+        # Категория товара не описана в разделе categories — сервис вернёт предупреждение,
+        # а ImportFailed проверяется на примере файла без обязательного поля id у товара
+        self.client.force_login(self.admin)
+        yaml_text = 'categories:\n  - id: 1\n    name: Смартфоны\ngoods:\n  - name: Galaxy\n'
+        response = self._post(yaml_text.encode('utf-8'))
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'Импорт не выполнен')
+        self.assertEqual(ProductInfo.objects.count(), 0)
 

@@ -1,10 +1,10 @@
 from django.contrib.auth.password_validation import validate_password
-from django.core.mail import send_mail
 from rest_framework import serializers
 
 from .models import (
     STATE_CHOICES, ConfirmEmailToken, Contact, Order, OrderItem, ProductInfo, ProductParameter, Shop, User,
 )
+from .tasks import send_email
 
 
 class RegisterSerializer(serializers.ModelSerializer):
@@ -17,7 +17,7 @@ class RegisterSerializer(serializers.ModelSerializer):
     def create(self, validated_data):
         user = User.objects.create_user(is_active=False, **validated_data)
         token = ConfirmEmailToken.objects.create(user=user)
-        send_mail(
+        send_email.delay(
             subject='Подтверждение регистрации',
             message=f'Токен для подтверждения email: {token.key}',
             from_email=None,
