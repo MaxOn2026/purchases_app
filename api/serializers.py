@@ -48,6 +48,13 @@ class ProductInfoSerializer(serializers.ModelSerializer):
         )
 
 
+class ProductInfoAdminSerializer(ProductInfoSerializer):
+    """Склад: администратор меняет остаток и цены, остальные поля только для чтения."""
+
+    class Meta(ProductInfoSerializer.Meta):
+        read_only_fields = ('model', 'description')
+
+
 class ShopStateSerializer(serializers.ModelSerializer):
     class Meta:
         model = Shop
@@ -178,6 +185,15 @@ class OrderListSerializer(serializers.ModelSerializer):
     class Meta:
         model = Order
         fields = ('id', 'dt', 'state', 'total_price')
+
+
+class OrderStaffListSerializer(OrderListSerializer):
+    """Заказ в списке администратора: дополнительно email покупателя."""
+
+    user = serializers.EmailField(source='user.email', read_only=True)
+
+    class Meta(OrderListSerializer.Meta):
+        fields = ('id', 'dt', 'state', 'total_price', 'user')
 
 
 class OrderDetailSerializer(OrderListSerializer):

@@ -1,3 +1,173 @@
-from django.contrib import admin
+from django import forms
+from django.contrib import admin, messages
 
-# Register your models here.
+from .models import (
+    Category, ConfirmEmailToken, Contact, Order, OrderItem, Parameter, Product, ProductInfo,
+    ProductParameter, Shop, User,
+)
+from .services.orders import notify_state_changed
+
+
+class UserCreationForm(forms.ModelForm):
+    """Создание пользователя в админке: email и пароль, username модель заполняет из email."""
+    password1 = forms.CharField(label='Пароль', widget=forms.PasswordInput)
+    password2 = forms.CharField(label='Повтор пароля', widget=forms.PasswordInput)
+
+    class Meta:
+        model = User
+        fields = ('email', 'first_name', 'last_name', 'type', 'is_staff', 'is_active')
+
+    def clean(self):
+        cleaned = super().clean()
+        if cleaned.get('password1') and cleaned.get('password1') != cleaned.get('password2'):
+            self.add_error('password2', 'Пароли не совпадают')
+        return cleaned
+
+    def save(self, commit=True):
+        user = super().save(commit=False)
+        user.set_password(self.cleaned_data['password1'])
+        if commit:
+            user.save()
+        return user
+
+
+class UserChangeForm(forms.ModelForm):
+    """Правка пользователя: пароль меняется, только если поле заполнено."""
+    password = forms.CharField(
+        label='Новый пароль', required=False, widget=forms.PasswordInput,
+        help_text='Оставьте пустым, чтобы не менять пароль',
+    )
+
+    class Meta:
+        model = User
+        fields = (
+            'email', 'first_name', 'last_name', 'company', 'position', 'type',
+            'is_active', 'is_staff', 'is_superuser',
+        )
+
+    def save(self, commit=True):
+        user = super().save(commit=False)
+        if self.cleaned_data.get('password'):
+            user.set_password(self.cleaned_data['password'])
+        if commit:
+            user.save()
+        return user
+
+
+@admin.register(User)
+class UserAdmin(admin.ModelAdmin):
+    """Пользователи: вход в админку по email, пароль задаётся в карточке."""
+    form = UserChangeForm
+    add_form = UserCreationForm
+    list_display = ('email', 'first_name', 'last_name', 'type', 'is_staff', 'is_active')
+    list_filter = ('type', 'is_staff', 'is_active')
+    search_fields = ('email', 'first_name', 'last_name')
+    ordering = ('email',)
+    fieldsets = (
+        (None, {'fields': ('email', 'password')}),
+        ('Личные данные', {'fields': ('first_name', 'last_name', 'company', 'position')}),
+        ('Доступ', {'fields': ('type', 'is_active', 'is_staff', 'is_superuser')}),
+    )
+    add_fieldsets = (
+        (None, {
+            'classes': ('wide',),
+            'fields': (
+                'email', 'password1', 'password2', 'first_name', 'last_name',
+                'type', 'is_staff', 'is_active',
+            ),
+        }),
+    )
+
+    def get_fieldsets(self, request, obj=None):
+        # При создании показываем поля с паролем, при правке — обычные
+        if obj is None:
+            return self.add_fieldsets
+        return super().get_fieldsets(request, obj)
+
+    def get_form(self, request, obj=None, change=False, **kwargs):
+        if obj is None:
+            kwargs['form'] = self.add_form
+        return super().get_form(request, obj, change=change, **kwargs)
+
+
+@admin.register(Shop)
+class ShopAdmin(admin.ModelAdmin):
+    """Магазины: статус приёма заказов и привязанный пользователь-поставщик."""
+    list_display = ('name', 'url', 'user', 'state')
+    list_filter = ('state',)
+    search_fields = ('name',)
+
+
+@admin.register(Category)
+class CategoryAdmin(admin.ModelAdmin):
+    list_display = ('name',)
+    search_fields = ('name',)
+    filter_horizontal = ('shops',)
+
+
+@admin.register(Product)
+class ProductAdmin(admin.ModelAdmin):
+    list_display = ('name', 'category')
+    list_filter = ('category',)
+    search_fields = ('name',)
+
+
+class ProductParameterInline(admin.TabularInline):
+    """Характеристики товара в карточке склада."""
+    model = ProductParameter
+    extra = 0
+
+
+@admin.register(ProductInfo)
+class ProductInfoAdmin(admin.ModelAdmin):
+    """Склад: остаток и цены товара в разрезе магазина."""
+    list_display = ('product', 'shop', 'model', 'quantity', 'price', 'price_rrc')
+    list_filter = ('shop', 'product__category')
+    search_fields = ('product__name', 'model')
+    inlines = (ProductParameterInline,)
+
+
+@admin.register(Parameter)
+class ParameterAdmin(admin.ModelAdmin):
+    list_display = ('name',)
+    search_fields = ('name',)
+
+
+@admin.register(Contact)
+class ContactAdmin(admin.ModelAdmin):
+    list_display = ('user', 'first_name', 'last_name', 'city', 'street', 'phone')
+    search_fields = ('user__email', 'last_name')
+
+
+class OrderItemInline(admin.TabularInline):
+    """Позиции заказа в карточке заказа."""
+    model = OrderItem
+    extra = 0
+
+
+@admin.register(Order)
+class OrderAdmin(admin.ModelAdmin):
+    """Заказы: смена статуса в админке так же уведомляет клиента, как и через API."""
+    list_display = ('id', 'user', 'state', 'dt')
+    list_filter = ('state',)
+    search_fields = ('user__email',)
+    inlines = (OrderItemInline,)
+
+    def save_model(self, request, obj, form, change):
+        # Прежний статус нужен, чтобы понять, изменил ли его администратор в форме
+        old_state = None
+        if change:
+            old_state = Order.objects.filter(pk=obj.pk).values_list('state', flat=True).first()
+        super().save_model(request, obj, form, change)
+        if old_state is not None and old_state != obj.state and obj.state != 'basket':
+            # Ошибка почты не откатывает статус: администратор видит предупреждение в админке
+            for error in notify_state_changed(obj, old_state, obj.state):
+                self.message_user(request, error, level=messages.WARNING)
+
+
+@admin.register(ConfirmEmailToken)
+class ConfirmEmailTokenAdmin(admin.ModelAdmin):
+    list_display = ('user', 'key', 'created_at')
+    readonly_fields = ('key', 'created_at')
+    search_fields = ('user__email',)
+

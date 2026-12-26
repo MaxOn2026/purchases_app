@@ -2,10 +2,11 @@ import smtplib
 from unittest.mock import patch
 
 from django.conf import settings
+from django.contrib import admin
 from django.core import mail
 from django.core.cache import cache
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.test import TestCase
+from django.test import Client, TestCase
 from django.urls import reverse
 from django_rest_passwordreset.models import ResetPasswordToken
 from rest_framework.request import Request
@@ -907,5 +908,451 @@ class OrderStateTest(TestCase):
         self.assertEqual(response.status_code, 400)
         self.order.refresh_from_db()
         self.assertEqual(self.order.state, 'new')
+
+
+class OrderStateNotificationTest(TestCase):
+    """Смена статуса администратором: письмо клиенту и предупреждения при сбое почты."""
+
+    def setUp(self):
+        self.buyer = User.objects.create_user(
+            email='buyer@example.com', password='StrongPass123!', is_active=True, type='buyer',
+        )
+        self.admin = User.objects.create_user(
+            email='admin@example.com', password='StrongPass123!', is_active=True, type='buyer',
+            is_staff=True,
+        )
+        self.order = Order.objects.create(user=self.buyer, state='new')
+
+    def _patch(self, state):
+        return self.client.patch(
+            reverse('api:order_detail', args=[self.order.id]),
+            {'state': state},
+            content_type='application/json',
+        )
+
+    def test_state_change_sends_email_to_customer(self):
+        self.client.force_login(self.admin)
+        response = self._patch('sent')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()['warnings'], [])
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(mail.outbox[0].to, ['buyer@example.com'])
+        self.assertIn(f'Статус заказа №{self.order.id} изменён', mail.outbox[0].subject)
+        self.assertIn('Новый', mail.outbox[0].body)
+        self.assertIn('Отправлен', mail.outbox[0].body)
+
+    def test_same_state_sends_no_email(self):
+        self.client.force_login(self.admin)
+        response = self._patch('new')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(mail.outbox), 0)
+
+    def test_mail_failure_keeps_state_and_returns_warnings(self):
+        self.client.force_login(self.admin)
+        with patch('api.services.orders.send_mail', side_effect=smtplib.SMTPException('down')):
+            response = self._patch('sent')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(response.json()['warnings']), 1)
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.state, 'sent')
+
+    def test_buyer_gets_403_without_email(self):
+        self.client.force_login(self.buyer)
+        response = self._patch('sent')
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(len(mail.outbox), 0)
+
+
+class AdminOrderListTest(TestCase):
+    """Список заказов администратора: все заказы, email покупателя и фильтр по статусу."""
+
+    def setUp(self):
+        self.buyer = User.objects.create_user(
+            email='buyer@example.com', password='StrongPass123!', is_active=True, type='buyer',
+        )
+        self.other = User.objects.create_user(
+            email='other@example.com', password='StrongPass123!', is_active=True, type='buyer',
+        )
+        self.admin = User.objects.create_user(
+            email='admin@example.com', password='StrongPass123!', is_active=True, type='buyer',
+            is_staff=True,
+        )
+        shop = Shop.objects.create(name='Shop A')
+        category = Category.objects.create(name='Phones')
+        product = Product.objects.create(name='Galaxy', category=category)
+        self.info = ProductInfo.objects.create(
+            product=product, shop=shop, external_id=1, quantity=5, price=100, price_rrc=120,
+        )
+        self.order = Order.objects.create(user=self.buyer, state='new')
+        OrderItem.objects.create(order=self.order, product_info=self.info, quantity=2)
+        self.other_order = Order.objects.create(user=self.other, state='sent')
+        # Корзина в список заказов не попадает
+        Order.objects.create(user=self.buyer, state='basket')
+
+    def test_admin_sees_all_orders_with_buyer_email(self):
+        self.client.force_login(self.admin)
+        response = self.client.get(reverse('api:order'))
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertEqual(len(data), 2)
+        by_id = {item['id']: item for item in data}
+        self.assertEqual(by_id[self.order.id]['user'], 'buyer@example.com')
+        self.assertEqual(by_id[self.other_order.id]['user'], 'other@example.com')
+
+    def test_buyer_sees_only_own_orders_without_user_field(self):
+        self.client.force_login(self.buyer)
+        response = self.client.get(reverse('api:order'))
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertEqual([item['id'] for item in data], [self.order.id])
+        self.assertNotIn('user', data[0])
+
+    def test_admin_filters_orders_by_state(self):
+        self.client.force_login(self.admin)
+        response = self.client.get(reverse('api:order'), {'state': 'sent'})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual([item['id'] for item in response.json()], [self.other_order.id])
+
+    def test_invalid_state_filter_returns_400(self):
+        self.client.force_login(self.admin)
+        response = self.client.get(reverse('api:order'), {'state': 'basket'})
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('error', response.json())
+
+
+class AdminOrderDetailTest(TestCase):
+    """Администратор читает детали любого заказа, покупатель — только своего."""
+
+    def setUp(self):
+        self.buyer = User.objects.create_user(
+            email='buyer@example.com', password='StrongPass123!', is_active=True, type='buyer',
+        )
+        self.other = User.objects.create_user(
+            email='other@example.com', password='StrongPass123!', is_active=True, type='buyer',
+        )
+        self.admin = User.objects.create_user(
+            email='admin@example.com', password='StrongPass123!', is_active=True, type='buyer',
+            is_staff=True,
+        )
+        shop = Shop.objects.create(name='Shop A')
+        category = Category.objects.create(name='Phones')
+        product = Product.objects.create(name='Galaxy', category=category)
+        info = ProductInfo.objects.create(
+            product=product, shop=shop, external_id=1, quantity=5, price=100, price_rrc=120,
+        )
+        self.foreign_order = Order.objects.create(user=self.other, state='new')
+        OrderItem.objects.create(order=self.foreign_order, product_info=info, quantity=2)
+
+    def test_admin_reads_foreign_order(self):
+        self.client.force_login(self.admin)
+        response = self.client.get(reverse('api:order_detail', args=[self.foreign_order.id]))
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertEqual(data['id'], self.foreign_order.id)
+        self.assertEqual(data['items'][0]['name'], 'Galaxy')
+
+    def test_buyer_cannot_read_foreign_order(self):
+        self.client.force_login(self.buyer)
+        response = self.client.get(reverse('api:order_detail', args=[self.foreign_order.id]))
+        self.assertEqual(response.status_code, 404)
+
+
+class ProductStockUpdateTest(TestCase):
+    """Склад: администратор меняет остаток и цены через PATCH /api/products/<id>/."""
+
+    def setUp(self):
+        self.buyer = User.objects.create_user(
+            email='buyer@example.com', password='StrongPass123!', is_active=True, type='buyer',
+        )
+        self.admin = User.objects.create_user(
+            email='admin@example.com', password='StrongPass123!', is_active=True, type='buyer',
+            is_staff=True,
+        )
+        shop = Shop.objects.create(name='Shop A')
+        category = Category.objects.create(name='Phones')
+        product = Product.objects.create(name='Galaxy', category=category)
+        self.info = ProductInfo.objects.create(
+            product=product, shop=shop, external_id=1, model='S24', quantity=5, price=100, price_rrc=120,
+        )
+
+    def _patch(self, data):
+        return self.client.patch(
+            reverse('api:product-detail', args=[self.info.id]), data, content_type='application/json',
+        )
+
+    def test_admin_updates_quantity_and_prices(self):
+        self.client.force_login(self.admin)
+        response = self._patch({'quantity': 10, 'price': 95, 'price_rrc': 130})
+        self.assertEqual(response.status_code, 200)
+        self.info.refresh_from_db()
+        self.assertEqual(self.info.quantity, 10)
+        self.assertEqual(self.info.price, 95)
+        self.assertEqual(self.info.price_rrc, 130)
+        # Ответ — полная карточка товара, как в GET /api/products/<id>/
+        self.assertEqual(response.json()['name'], 'Galaxy')
+        self.assertEqual(response.json()['quantity'], 10)
+
+    def test_admin_cannot_change_model_and_description(self):
+        self.client.force_login(self.admin)
+        response = self._patch({'quantity': 7, 'model': 'Hacked', 'description': 'Hacked'})
+        self.assertEqual(response.status_code, 200)
+        self.info.refresh_from_db()
+        self.assertEqual(self.info.quantity, 7)
+        self.assertEqual(self.info.model, 'S24')
+        self.assertEqual(self.info.description, '')
+
+    def test_buyer_cannot_update_stock(self):
+        self.client.force_login(self.buyer)
+        response = self._patch({'quantity': 0})
+        self.assertEqual(response.status_code, 403)
+        self.info.refresh_from_db()
+        self.assertEqual(self.info.quantity, 5)
+
+    def test_anonymous_cannot_update_stock(self):
+        response = self._patch({'quantity': 0})
+        self.assertEqual(response.status_code, 401)
+
+    def test_negative_quantity_returns_400(self):
+        self.client.force_login(self.admin)
+        response = self._patch({'quantity': -1})
+        self.assertEqual(response.status_code, 400)
+        self.info.refresh_from_db()
+        self.assertEqual(self.info.quantity, 5)
+
+
+class AdminSiteTest(TestCase):
+    """Django admin: модели склада и заказов зарегистрированы, смена статуса уведомляет клиента."""
+
+    def setUp(self):
+        self.admin = User.objects.create_superuser(email='root@example.com', password='StrongPass123!')
+        self.buyer = User.objects.create_user(
+            email='buyer@example.com', password='StrongPass123!', is_active=True, type='buyer',
+        )
+        shop = Shop.objects.create(name='Shop A')
+        category = Category.objects.create(name='Phones')
+        product = Product.objects.create(name='Galaxy', category=category)
+        self.info = ProductInfo.objects.create(
+            product=product, shop=shop, external_id=1, quantity=5, price=100, price_rrc=120,
+        )
+        self.order = Order.objects.create(user=self.buyer, state='new')
+
+    def test_models_are_registered(self):
+        models = (User, Shop, Category, Product, ProductInfo, Parameter, Contact, Order, ConfirmEmailToken)
+        for model in models:
+            self.assertTrue(admin.site.is_registered(model), model.__name__)
+
+    def test_admin_pages_are_available(self):
+        self.client.force_login(self.admin)
+        urls = (
+            '/admin/api/order/',
+            f'/admin/api/order/{self.order.id}/change/',
+            '/admin/api/productinfo/',
+            f'/admin/api/productinfo/{self.info.id}/change/',
+            '/admin/api/user/',
+            '/admin/api/user/add/',
+        )
+        for url in urls:
+            self.assertEqual(self.client.get(url).status_code, 200, url)
+
+    def test_state_change_in_admin_sends_email(self):
+        self.client.force_login(self.admin)
+        response = self.client.post(f'/admin/api/order/{self.order.id}/change/', {
+            'user': self.buyer.id,
+            'state': 'sent',
+            'contact': '',
+            'ordered_items-TOTAL_FORMS': '0',
+            'ordered_items-INITIAL_FORMS': '0',
+            'ordered_items-MIN_NUM_FORMS': '0',
+            'ordered_items-MAX_NUM_FORMS': '1000',
+        })
+        self.assertEqual(response.status_code, 302)
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.state, 'sent')
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(mail.outbox[0].to, ['buyer@example.com'])
+
+    def test_user_add_form_creates_active_user(self):
+        self.client.force_login(self.admin)
+        response = self.client.post('/admin/api/user/add/', {
+            'email': 'new@example.com',
+            'password1': 'StrongPass123!',
+            'password2': 'StrongPass123!',
+            'first_name': 'Ivan',
+            'last_name': 'Petrov',
+            'type': 'buyer',
+            'is_active': 'on',
+        })
+        self.assertEqual(response.status_code, 302)
+        user = User.objects.get(email='new@example.com')
+        self.assertTrue(user.check_password('StrongPass123!'))
+        # username в модели обязателен: админка заполняет его из email
+        self.assertEqual(user.username, 'new@example.com')
+
+
+class EndToEndScenarioTest(TestCase):
+    """
+    Сквозной сценарий из раздела 1 PLAN.md: регистрация → письмо → подтверждение email →
+    вход по JWT → корзина с товарами двух магазинов → адрес доставки → подтверждение заказа →
+    письма клиенту и администратору → список и детали заказа.
+    Все шаги идут через HTTP, как у внешнего клиента, а не через прямые вызовы сервисов.
+    """
+
+    PASSWORD = 'StrongPass123!'
+    BUYER_EMAIL = 'buyer@example.com'
+
+    def setUp(self):
+        # Два магазина с товарами: заказ должен собираться из разных поставщиков
+        category = Category.objects.create(name='Смартфоны')
+        shop_a = Shop.objects.create(name='Связной')
+        shop_b = Shop.objects.create(name='М.Видео')
+        phone = Product.objects.create(name='iPhone XS Max', category=category)
+        charger = Product.objects.create(name='Зарядное устройство', category=category)
+        self.phone_info = ProductInfo.objects.create(
+            product=phone, shop=shop_a, external_id=1, quantity=5, price=110000, price_rrc=116990,
+        )
+        self.charger_info = ProductInfo.objects.create(
+            product=charger, shop=shop_b, external_id=2, quantity=3, price=1500, price_rrc=2000,
+        )
+
+    def _register_and_login(self):
+        """Шаг 1: регистрация, токен из письма, подтверждение email и вход по JWT."""
+        response = self.client.post(
+            reverse('api:register'),
+            {
+                'first_name': 'Ivan', 'last_name': 'Petrov',
+                'email': self.BUYER_EMAIL, 'password': self.PASSWORD,
+            },
+            content_type='application/json',
+        )
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(len(mail.outbox), 1)
+
+        # Токен берём из тела письма, как это делает настоящий пользователь
+        confirmation_token = mail.outbox[0].body.split(': ')[-1].strip()
+        response = self.client.post(
+            reverse('api:confirm_email'),
+            {'email': self.BUYER_EMAIL, 'token': confirmation_token},
+            content_type='application/json',
+        )
+        self.assertEqual(response.status_code, 200)
+
+        response = self.client.post(
+            reverse('api:login'),
+            {'email': self.BUYER_EMAIL, 'password': self.PASSWORD},
+            content_type='application/json',
+        )
+        self.assertEqual(response.status_code, 200)
+        tokens = response.json()
+        # Дальше запросы идут так же, как у внешнего клиента, — с токеном в заголовке
+        self.client = Client(headers={'Authorization': f"Bearer {tokens['access']}"})
+        mail.outbox.clear()
+        return tokens
+
+    def _fill_basket(self):
+        """Шаг 2: в корзину добавляются товары двух магазинов, возвращается id корзины."""
+        for info, quantity in ((self.phone_info, 2), (self.charger_info, 1)):
+            response = self.client.post(
+                reverse('api:basket'),
+                {'product_info': info.id, 'quantity': quantity},
+                content_type='application/json',
+            )
+            self.assertEqual(response.status_code, 201)
+        return Order.objects.get(user__email=self.BUYER_EMAIL, state='basket').id
+
+    def _create_contact(self):
+        """Шаг 3: адрес доставки создаётся через API, возвращается его id."""
+        response = self.client.post(
+            reverse('api:contact-list'),
+            {
+                'first_name': 'Ivan', 'last_name': 'Petrov', 'email': self.BUYER_EMAIL,
+                'city': 'Москва', 'street': 'Ленина', 'house': '1', 'apartment': '10',
+                'phone': '+70000000000',
+            },
+            content_type='application/json',
+        )
+        self.assertEqual(response.status_code, 201)
+        return response.json()['id']
+
+    def _confirm_order(self):
+        """Проходит шаги 1–3 целиком и возвращает тело ответа POST /api/order/."""
+        self._register_and_login()
+        response = self.client.post(
+            reverse('api:order'),
+            {'basket_id': self._fill_basket(), 'contact_id': self._create_contact()},
+            content_type='application/json',
+        )
+        self.assertEqual(response.status_code, 201)
+        return response.json()
+
+    def test_registration_email_confirmation_and_login(self):
+        tokens = self._register_and_login()
+        self.assertIn('refresh', tokens)
+
+        user = User.objects.get(email=self.BUYER_EMAIL)
+        self.assertTrue(user.is_active)
+        self.assertFalse(ConfirmEmailToken.objects.filter(user=user).exists())
+
+        # Токен из заголовка принимается: /api/me/ возвращает данные покупателя
+        response = self.client.get(reverse('api:me'))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()['email'], self.BUYER_EMAIL)
+
+    def test_basket_with_products_from_two_shops(self):
+        self._register_and_login()
+        self._fill_basket()
+
+        response = self.client.get(reverse('api:basket'))
+        self.assertEqual(response.status_code, 200)
+        items = response.json()
+        self.assertEqual(len(items), 2)
+        self.assertEqual({item['shop'] for item in items}, {'Связной', 'М.Видео'})
+        # 2 × 110000 + 1 × 1500
+        self.assertEqual(sum(item['sum'] for item in items), 221500)
+
+    def test_confirm_order_sends_emails_and_decreases_stock(self):
+        order = self._confirm_order()
+        self.assertEqual(order['warnings'], [])
+        self.assertEqual(order['state'], 'Новый')
+        self.assertEqual(order['total_price'], 221500)
+
+        # Остатки списаны, корзина перестала быть корзиной
+        self.phone_info.refresh_from_db()
+        self.charger_info.refresh_from_db()
+        self.assertEqual(self.phone_info.quantity, 3)
+        self.assertEqual(self.charger_info.quantity, 2)
+        self.assertFalse(Order.objects.filter(user__email=self.BUYER_EMAIL, state='basket').exists())
+
+        # Два письма: подтверждение покупателю и накладная администратору
+        self.assertEqual(len(mail.outbox), 2)
+        customer_mail, admin_mail = mail.outbox
+        self.assertEqual(customer_mail.to, [self.BUYER_EMAIL])
+        self.assertIn('iPhone XS Max', customer_mail.body)
+        self.assertIn('Москва, ул. Ленина, дом 1, кв. 10', customer_mail.body)
+        self.assertIn('Итого: 221500', customer_mail.body)
+        self.assertEqual(admin_mail.to, [settings.ADMIN_EMAIL])
+        # Накладная разбита по магазинам: в заказе товары двух поставщиков
+        self.assertIn('Магазин: Связной', admin_mail.body)
+        self.assertIn('Магазин: М.Видео', admin_mail.body)
+        self.assertIn(self.BUYER_EMAIL, admin_mail.body)
+
+    def test_order_list_and_detail(self):
+        confirmed = self._confirm_order()
+
+        response = self.client.get(reverse('api:order'))
+        self.assertEqual(response.status_code, 200)
+        orders = response.json()
+        self.assertEqual(len(orders), 1)
+        self.assertEqual(orders[0]['id'], confirmed['id'])
+        self.assertEqual(orders[0]['state'], 'Новый')
+        self.assertEqual(orders[0]['total_price'], 221500)
+
+        response = self.client.get(reverse('api:order_detail', args=[confirmed['id']]))
+        self.assertEqual(response.status_code, 200)
+        detail = response.json()
+        self.assertEqual(
+            {item['name'] for item in detail['items']}, {'iPhone XS Max', 'Зарядное устройство'},
+        )
+        self.assertEqual(detail['contact']['city'], 'Москва')
+        self.assertEqual(detail['total_price'], 221500)
 
 

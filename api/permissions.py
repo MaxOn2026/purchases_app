@@ -11,8 +11,8 @@ class IsShop(BasePermission):
 class IsAdminOrReadOnly(BasePermission):
     """Чтение разрешено аутентифицированным пользователям, изменение — только администратору (is_staff)."""
 
-    # Текст отказа для смены статуса заказа: покупатель получает 403 с понятной причиной
-    message = 'Недостаточно прав для смены статуса'
+    # Общий текст отказа: подклассы уточняют его под конкретное действие
+    message = 'Недостаточно прав для изменения'
 
     def has_permission(self, request, view):
         if not (request.user and request.user.is_authenticated):
@@ -20,3 +20,9 @@ class IsAdminOrReadOnly(BasePermission):
         if request.method in SAFE_METHODS:
             return True
         return request.user.is_staff
+
+
+class IsAdminOrderStateOrReadOnly(IsAdminOrReadOnly):
+    """Смена статуса заказа: покупатель получает 403 с понятной причиной."""
+
+    message = 'Недостаточно прав для смены статуса'

@@ -6,16 +6,16 @@ from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework_simplejwt.views import TokenObtainPairView
 
-from .models import ConfirmEmailToken, Contact, Order, OrderItem, ProductInfo, Shop
-from .permissions import IsAdminOrReadOnly, IsShop
+from .models import STATE_CHOICES, ConfirmEmailToken, Contact, Order, OrderItem, ProductInfo, Shop
+from .permissions import IsAdminOrderStateOrReadOnly, IsAdminOrReadOnly, IsShop
 from .serializers import (
     BasketAddSerializer, BasketItemSerializer, BasketQuantitySerializer,
     ConfirmEmailSerializer, ContactSerializer, OrderConfirmSerializer, OrderDetailSerializer,
-    OrderListSerializer, OrderStateSerializer, ProductInfoSerializer, RegisterSerializer,
-    ShopOrderSerializer, ShopStateSerializer,
+    OrderListSerializer, OrderStaffListSerializer, OrderStateSerializer, ProductInfoAdminSerializer,
+    ProductInfoSerializer, RegisterSerializer, ShopOrderSerializer, ShopStateSerializer,
 )
 from .services.import_data import ImportFailed, import_shop_data
-from .services.orders import OrderFailed, confirm_order
+from .services.orders import OrderFailed, change_order_state, confirm_order
 
 
 @api_view(['GET'])
@@ -68,14 +68,20 @@ def me(request):
     })
 
 
-class ProductInfoViewSet(viewsets.ReadOnlyModelViewSet):
+class ProductInfoViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixins.UpdateModelMixin, viewsets.GenericViewSet):
+    """Каталог: чтение доступно всем аутентифицированным, изменение остатка и цен — администратору."""
     queryset = ProductInfo.objects.select_related('product__category', 'shop').prefetch_related(
         'product_parameters__parameter',
     )
-    serializer_class = ProductInfoSerializer
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAdminOrReadOnly]
     filterset_fields = ('shop', 'product__category', 'price')
     search_fields = ('product__name', 'model')
+
+    def get_serializer_class(self):
+        # На изменение (PATCH/PUT) отдаём сериализатор склада: меняются только остаток и цены
+        if self.action in ('update', 'partial_update'):
+            return ProductInfoAdminSerializer
+        return ProductInfoSerializer
 
 def _current_shop(request):
     try:
@@ -176,14 +182,27 @@ def basket(request):
 @api_view(['GET', 'POST'])
 @permission_classes([IsAuthenticated])
 def order(request):
-    """GET returns the user's confirmed orders (without the basket); POST confirms the basket."""
+    """GET возвращает заказы пользователя (корзина не входит), администратору — все заказы; POST подтверждает корзину."""
     if request.method == 'GET':
-        orders = (
-            Order.objects.filter(user=request.user)
-            .exclude(state='basket')
-            .prefetch_related('ordered_items__product_info__product')
-        )
-        return Response(OrderListSerializer(orders, many=True).data)
+        orders = Order.objects.exclude(state='basket')
+        if request.user.is_staff:
+            # Администратор видит все заказы и email покупателя в каждом из них
+            orders = orders.select_related('user')
+            serializer_class = OrderStaffListSerializer
+        else:
+            orders = orders.filter(user=request.user)
+            serializer_class = OrderListSerializer
+
+        # Необязательный фильтр по статусу: ?state=sent
+        state = request.query_params.get('state')
+        if state:
+            allowed_states = [code for code, _ in STATE_CHOICES if code != 'basket']
+            if state not in allowed_states:
+                return Response({'error': f'Недопустимый статус: {state}'}, status=status.HTTP_400_BAD_REQUEST)
+            orders = orders.filter(state=state)
+
+        orders = orders.prefetch_related('ordered_items__product_info__product')
+        return Response(serializer_class(orders, many=True).data)
 
     serializer = OrderConfirmSerializer(data=request.data, context={'request': request})
     if not serializer.is_valid():
@@ -204,12 +223,12 @@ def order(request):
 
 
 @api_view(['GET', 'PATCH'])
-@permission_classes([IsAdminOrReadOnly])
+@permission_classes([IsAdminOrderStateOrReadOnly])
 def order_detail(request, order_id):
-    """GET returns one of the user's orders; PATCH changes its status (administrators only)."""
+    """GET возвращает заказ пользователя (администратору — любой); PATCH меняет статус и уведомляет клиента."""
     orders = Order.objects.exclude(state='basket')
-    if request.method == 'GET':
-        # Чтение доступно только владельцу; администратор меняет статус любого заказа
+    if request.method == 'GET' and not request.user.is_staff:
+        # Чтение доступно только владельцу; администратор читает и меняет статус любого заказа
         orders = orders.filter(user=request.user)
     try:
         order_obj = (
@@ -225,8 +244,11 @@ def order_detail(request, order_id):
 
     serializer = OrderStateSerializer(order_obj, data=request.data, partial=True)
     serializer.is_valid(raise_exception=True)
-    serializer.save()
-    return Response(OrderDetailSerializer(order_obj).data)
+    mail_errors = change_order_state(order_obj, serializer.validated_data['state'])
+    data = OrderDetailSerializer(order_obj).data
+    # Статус изменён, но письмо могло не уйти: клиент получает список предупреждений
+    data['warnings'] = mail_errors
+    return Response(data)
 
 
 class ContactViewSet(mixins.ListModelMixin, mixins.CreateModelMixin, mixins.DestroyModelMixin, viewsets.GenericViewSet):

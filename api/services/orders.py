@@ -5,7 +5,7 @@ from django.core.mail import send_mail
 from django.db import transaction
 from django.db.models import F
 
-from api.models import ProductInfo
+from api.models import STATE_CHOICES, ProductInfo
 
 
 class OrderFailed(Exception):
@@ -128,3 +128,40 @@ def confirm_order(basket, contact):
     # Письма отправляем после выхода из atomic(): заказ уже закоммичен, ошибка почты его не откатывает
     mail_errors = _send_order_emails(basket.id, basket.user.email, customer_text, invoice_text)
     return basket, mail_errors
+
+
+def _format_state_change(order_id, old_state, new_state):
+    """Текст письма о смене статуса: старый и новый статус по-русски."""
+    states = dict(STATE_CHOICES)
+    old_display = states.get(old_state, old_state)
+    new_display = states.get(new_state, new_state)
+    return f'Статус заказа №{order_id} изменён: «{old_display}» → «{new_display}».\n'
+
+
+def notify_state_changed(order, old_state, new_state):
+    """
+    Письмо клиенту о смене статуса заказа.
+    Возвращает список ошибок отправки: статус уже изменён, ошибка почты его не откатывает.
+    """
+    if old_state == new_state:
+        return []
+    try:
+        send_mail(
+            subject=f'Статус заказа №{order.id} изменён',
+            message=_format_state_change(order.id, old_state, new_state),
+            from_email=None,
+            recipient_list=[order.user.email],
+        )
+    except (smtplib.SMTPException, OSError) as e:
+        return [f'Письмо клиенту не отправлено: {e}']
+    return []
+
+
+def change_order_state(order, new_state):
+    """Меняет статус заказа и уведомляет клиента письмом. Возвращает список ошибок отправки."""
+    old_state = order.state
+    if old_state == new_state:
+        return []
+    order.state = new_state
+    order.save(update_fields=['state'])
+    return notify_state_changed(order, old_state, new_state)
