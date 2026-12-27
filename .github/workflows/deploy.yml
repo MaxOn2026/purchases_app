@@ -1,0 +1,47 @@
+# Деплой: сборка, push в GHCR и развёртывание на VM по SSH.
+# Запускается только на push в main. Образы GHCR публичные (репозиторий публичный),
+# поэтому VM тянет их без docker login.
+name: Deploy
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  deploy:
+    name: Сборка, push в GHCR и деплой
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Сборка образов
+        run: docker compose build
+
+      - name: Вход в GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push образов в GHCR
+        run: |
+          docker push ghcr.io/maxon2026/purchases-app-web:latest
+          docker push ghcr.io/maxon2026/purchases-app-worker:latest
+
+      - name: Деплой на VM
+        uses: appleboy/ssh-action@v1.2.5
+        with:
+          host: ${{ secrets.VM_HOST }}
+          username: ${{ secrets.VM_USER }}
+          key: ${{ secrets.VM_SSH_KEY }}
+          port: ${{ secrets.VM_PORT || '22' }}
+          script: |
+            docker compose pull
+            docker compose up -d

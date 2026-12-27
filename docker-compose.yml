@@ -25,6 +25,7 @@ services:
       retries: 5
 
   web:
+    image: ghcr.io/maxon2026/purchases-app-web:latest
     build: .
     environment: *app-environment
     # Миграции применяются при каждом старте: на существующей базе это безопасно
@@ -38,6 +39,7 @@ services:
         condition: service_healthy
 
   worker:
+    image: ghcr.io/maxon2026/purchases-app-worker:latest
     build: .
     environment: *app-environment
     command: celery -A purchases worker --loglevel=info

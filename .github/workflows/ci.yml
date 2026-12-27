@@ -1,0 +1,42 @@
+# CI: проверки Django и тесты api на push и pull request.
+# Запускается на GitHub-hosted раннере (Docker предустановлен).
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    name: Проверки и тесты
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Установка uv и Python
+        uses: astral-sh/setup-uv@v10
+        with:
+          python-version: "3.14"
+
+      - name: Установка зависимостей
+        run: uv sync --locked
+
+      - name: Django check
+        run: uv run python manage.py check
+
+      - name: Проверка миграций
+        run: uv run python manage.py makemigrations --check --dry-run
+
+      - name: Тесты
+        run: uv run python manage.py test api --noinput
+
+  build:
+    name: Сборка Docker-образа
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Сборка образов
+        run: docker compose build
